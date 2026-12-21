@@ -11,3 +11,4 @@
 #define IDC_TRIM         1004
 #define IDC_DEFAULTS     1005
 #define IDC_REPLACE      1006
+#define IDC_AUTOSTART    1007

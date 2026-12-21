@@ -28,6 +28,8 @@ constexpr DWORD kVkC = 'C';
 const wchar_t kWndClass[] = L"TripleCopyHiddenWindow";
 const wchar_t kMutexName[] = L"Local\\TripleCopy.SingleInstance";
 const wchar_t kConfigName[] = L"TripleCopy.ini";
+const wchar_t kRunKeyPath[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+const wchar_t kRunValueName[] = L"TripleCopy";
 
 enum MenuId {
     IDM_ENABLE = 40001,
@@ -35,6 +37,7 @@ enum MenuId {
     IDM_RELOAD = 40003,
     IDM_OPEN_DIR = 40004,
     IDM_EXIT = 40005,
+    IDM_AUTOSTART = 40006,
 };
 
 struct Config {
@@ -72,11 +75,11 @@ bool g_dialogOpen = false;
 
 // ---------------------------------------------------------------- utilities
 
-std::wstring GetExeDir() {
+std::wstring GetExePath() {
     std::wstring buf(MAX_PATH, L'\0');
     for (;;) {
         DWORD n = GetModuleFileNameW(nullptr, &buf[0], static_cast<DWORD>(buf.size()));
-        if (n == 0) return L".";
+        if (n == 0) return std::wstring();
         if (n < buf.size() - 1) {
             buf.resize(n);
             break;
@@ -87,8 +90,14 @@ std::wstring GetExeDir() {
         }
         buf.resize(buf.size() * 2);
     }
-    size_t pos = buf.find_last_of(L"\\/");
-    return pos == std::wstring::npos ? std::wstring(L".") : buf.substr(0, pos);
+    return buf;
+}
+
+std::wstring GetExeDir() {
+    const std::wstring exe = GetExePath();
+    if (exe.empty()) return L".";
+    size_t pos = exe.find_last_of(L"\\/");
+    return pos == std::wstring::npos ? std::wstring(L".") : exe.substr(0, pos);
 }
 
 std::wstring WinErrorText(DWORD err) {
@@ -100,6 +109,74 @@ std::wstring WinErrorText(DWORD err) {
     if (buf) LocalFree(buf);
     while (!s.empty() && (s.back() == L'\r' || s.back() == L'\n' || s.back() == L' ')) s.pop_back();
     return s;
+}
+
+// ---------------------------------------------------------------- autostart
+// Per-user startup entry (HKCU\...\Run); requires no administrator rights.
+
+std::wstring AutoStartCommand() {
+    return L"\"" + GetExePath() + L"\"";
+}
+
+// True only when the startup entry exists and points to this executable.
+bool IsAutoStartEnabled() {
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, kRunKeyPath, 0, KEY_QUERY_VALUE, &key) != ERROR_SUCCESS) {
+        return false;
+    }
+    DWORD type = 0;
+    DWORD size = 0;
+    LONG r = RegQueryValueExW(key, kRunValueName, nullptr, &type, nullptr, &size);
+    if (r != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ) ||
+        size <= sizeof(wchar_t) || size > 33000 * sizeof(wchar_t)) {
+        RegCloseKey(key);
+        return false;
+    }
+    std::wstring val(size / sizeof(wchar_t), L'\0');
+    r = RegQueryValueExW(key, kRunValueName, nullptr, &type,
+                         reinterpret_cast<BYTE*>(&val[0]), &size);
+    RegCloseKey(key);
+    if (r != ERROR_SUCCESS) return false;
+    val.resize(wcsnlen(val.c_str(), val.size()));
+    const std::wstring cmd = AutoStartCommand();
+    return CompareStringOrdinal(val.c_str(), -1, cmd.c_str(), -1, TRUE) == CSTR_EQUAL;
+}
+
+bool SetAutoStart(bool enable, std::wstring& err) {
+    if (enable) {
+        HKEY key = nullptr;
+        LONG r = RegCreateKeyExW(HKEY_CURRENT_USER, kRunKeyPath, 0, nullptr, 0, KEY_SET_VALUE,
+                                 nullptr, &key, nullptr);
+        if (r != ERROR_SUCCESS) {
+            err = WinErrorText(static_cast<DWORD>(r));
+            return false;
+        }
+        const std::wstring cmd = AutoStartCommand();
+        r = RegSetValueExW(key, kRunValueName, 0, REG_SZ,
+                           reinterpret_cast<const BYTE*>(cmd.c_str()),
+                           static_cast<DWORD>((cmd.size() + 1) * sizeof(wchar_t)));
+        RegCloseKey(key);
+        if (r != ERROR_SUCCESS) {
+            err = WinErrorText(static_cast<DWORD>(r));
+            return false;
+        }
+        return true;
+    }
+
+    HKEY key = nullptr;
+    LONG r = RegOpenKeyExW(HKEY_CURRENT_USER, kRunKeyPath, 0, KEY_SET_VALUE, &key);
+    if (r == ERROR_FILE_NOT_FOUND) return true;
+    if (r != ERROR_SUCCESS) {
+        err = WinErrorText(static_cast<DWORD>(r));
+        return false;
+    }
+    r = RegDeleteValueW(key, kRunValueName);
+    RegCloseKey(key);
+    if (r != ERROR_SUCCESS && r != ERROR_FILE_NOT_FOUND) {
+        err = WinErrorText(static_cast<DWORD>(r));
+        return false;
+    }
+    return true;
 }
 
 std::wstring Utf8ToWide(const std::string& s) {
@@ -594,6 +671,8 @@ INT_PTR CALLBACK SettingsProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM lParam)
             g_dialogOpen = true;
             const auto* c = reinterpret_cast<const Config*>(lParam);
             FillDialogDefaults(hDlg, *c);
+            CheckDlgButton(hDlg, IDC_AUTOSTART,
+                           IsAutoStartEnabled() ? BST_CHECKED : BST_UNCHECKED);
             SendDlgItemMessageW(hDlg, IDC_INTERVAL, EM_SETLIMITTEXT, 4, 0);
 
             RECT rc{};
@@ -642,8 +721,20 @@ INT_PTR CALLBACK SettingsProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM lParam)
                     nc.collapseSpaces = IsDlgButtonChecked(hDlg, IDC_COLLAPSE) == BST_CHECKED;
                     nc.trimSpaces = IsDlgButtonChecked(hDlg, IDC_TRIM) == BST_CHECKED;
                     nc.replacements = reps;
+                    const bool wantAutoStart =
+                        IsDlgButtonChecked(hDlg, IDC_AUTOSTART) == BST_CHECKED;
+                    const bool hadAutoStart = IsAutoStartEnabled();
                     g_dialogOpen = false;
                     ApplyConfig(nc, true, hDlg);
+                    if (wantAutoStart != hadAutoStart) {
+                        std::wstring err;
+                        if (!SetAutoStart(wantAutoStart, err)) {
+                            const std::wstring msg =
+                                L"无法修改开机自启动设置：\n" + err;
+                            MessageBoxW(hDlg, msg.c_str(), L"TripleCopy",
+                                        MB_ICONWARNING | MB_OK);
+                        }
+                    }
                     EndDialog(hDlg, IDOK);
                     return TRUE;
                 }
@@ -683,6 +774,15 @@ void HandleMenuCommand(int cmd) {
             ApplyConfig(nc, true, g_hwnd);
             break;
         }
+        case IDM_AUTOSTART: {
+            const bool enable = !IsAutoStartEnabled();
+            std::wstring err;
+            if (!SetAutoStart(enable, err)) {
+                const std::wstring msg = L"无法修改开机自启动设置：\n" + err;
+                MessageBoxW(g_hwnd, msg.c_str(), L"TripleCopy", MB_ICONWARNING | MB_OK);
+            }
+            break;
+        }
         case IDM_SETTINGS:
             ShowSettings();
             break;
@@ -705,6 +805,8 @@ void ShowTrayMenu() {
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
     AppendMenuW(menu, MF_STRING | (g_cfg.enabled ? MF_CHECKED : 0), IDM_ENABLE, L"启用文本整理");
+    AppendMenuW(menu, MF_STRING | (IsAutoStartEnabled() ? MF_CHECKED : 0), IDM_AUTOSTART,
+                L"开机自动启动");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, IDM_SETTINGS, L"设置...");
     AppendMenuW(menu, MF_STRING, IDM_RELOAD, L"重新加载配置");

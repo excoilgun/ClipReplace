@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# TripleCopy v1.1.0 交叉编译脚本（Linux + MinGW-w64 GCC 13）
+# TripleCopy v1.2.0 交叉编译脚本（Linux + MinGW-w64 GCC 13）
 # 依赖：apt-get install g++-mingw-w64-x86-64
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -15,7 +15,7 @@ x86_64-w64-mingw32-g++ -Os -s -std=c++17 -Wall -Wextra -mwindows -municode \
   -Wl,--gc-sections \
   -Isrc src/main.cpp src/text_transform.cpp build/res.o \
   -o build/TripleCopy.exe \
-  -luser32 -lshell32 -lgdi32
+  -luser32 -lshell32 -lgdi32 -ladvapi32
 
 echo "== [3/3] 结果"
 ls -l build/TripleCopy.exe
