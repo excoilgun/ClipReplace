@@ -1,0 +1,61 @@
+#pragma code_page(65001)
+#include <windows.h>
+#include "resource.h"
+
+IDI_APP ICON "app.ico"
+1 24 "app.manifest"
+
+IDD_SETTINGS DIALOGEX 0, 0, 250, 262
+STYLE DS_SETFONT | DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "TripleCopy 设置"
+FONT 9, "Microsoft YaHei UI"
+BEGIN
+    CONTROL         "启用三连 Ctrl+C 文本整理", IDC_ENABLED, "Button",
+                    BS_AUTOCHECKBOX | WS_TABSTOP, 12, 10, 200, 12
+    GROUPBOX        "触发", IDC_STATIC, 12, 28, 226, 44
+    LTEXT           "连续 3 次 Ctrl+C 的最大间隔（毫秒）：", IDC_STATIC, 20, 42, 146, 10
+    EDITTEXT        IDC_INTERVAL, 172, 40, 54, 14, ES_AUTOHSCROLL | ES_NUMBER | WS_TABSTOP
+    GROUPBOX        "文本整理", IDC_STATIC, 12, 78, 226, 40
+    CONTROL         "合并连续空格（只保留一个）", IDC_COLLAPSE, "Button",
+                    BS_AUTOCHECKBOX | WS_TABSTOP, 20, 92, 200, 12
+    CONTROL         "去除首尾空格", IDC_TRIM, "Button",
+                    BS_AUTOCHECKBOX | WS_TABSTOP, 20, 106, 200, 12
+    GROUPBOX        "自定义替换", IDC_STATIC, 12, 124, 226, 92
+    LTEXT           "每行一条：原字符=替换文本，留空表示删除该字符", IDC_STATIC, 20, 137, 212, 10
+    EDITTEXT        IDC_REPLACE, 20, 150, 210, 58,
+                    ES_MULTILINE | ES_AUTOVSCROLL | ES_AUTOHSCROLL | ES_WANTRETURN | WS_VSCROLL | WS_TABSTOP
+    LTEXT           "自定义替换优先于内置规则；变音字符转英文，全角转半角。", IDC_STATIC, 12, 221, 226, 10
+    LTEXT           "配置保存在程序同目录的 TripleCopy.ini，仅在设置改动时写入。", IDC_STATIC, 12, 232, 226, 10
+    PUSHBUTTON      "恢复默认", IDC_DEFAULTS, 12, 246, 52, 14
+    DEFPUSHBUTTON   "确定", IDOK, 138, 246, 48, 14
+    PUSHBUTTON      "取消", IDCANCEL, 190, 246, 48, 14
+END
+
+1 VERSIONINFO
+FILEVERSION     1,1,0,0
+PRODUCTVERSION  1,1,0,0
+FILEFLAGSMASK   0x3fL
+FILEFLAGS       0x0L
+FILEOS          0x40004L
+FILETYPE        0x1L
+FILESUBTYPE     0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "CompanyName",      "excoilgun"
+            VALUE "FileDescription",  "TripleCopy - triple Ctrl+C text cleaner"
+            VALUE "FileVersion",      "1.1.0"
+            VALUE "InternalName",     "TripleCopy"
+            VALUE "LegalCopyright",   "Copyright (C) 2026 excoilgun"
+            VALUE "OriginalFilename", "TripleCopy.exe"
+            VALUE "ProductName",      "TripleCopy"
+            VALUE "ProductVersion",   "1.1.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END

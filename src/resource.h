@@ -1,0 +1,13 @@
+#pragma once
+
+#define IDC_STATIC       -1
+
+#define IDI_APP          101
+#define IDD_SETTINGS     102
+
+#define IDC_ENABLED      1001
+#define IDC_INTERVAL     1002
+#define IDC_COLLAPSE     1003
+#define IDC_TRIM         1004
+#define IDC_DEFAULTS     1005
+#define IDC_REPLACE      1006

@@ -1,0 +1,4 @@
+build/*.exe
+build/*.o
+build/*.res
+*.tmp

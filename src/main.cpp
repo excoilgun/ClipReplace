@@ -1,0 +1,834 @@
+#define _WIN32_WINNT 0x0601
+#define WINVER 0x0601
+
+#include <windows.h>
+#include <shellapi.h>
+
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "resource.h"
+#include "text_transform.h"
+
+namespace {
+
+constexpr UINT WM_TRAYICON = WM_APP + 1;
+constexpr UINT WM_OPEN_SETTINGS = WM_APP + 2;
+constexpr UINT_PTR TIMER_CLIPBOARD = 1;
+constexpr UINT TRAY_ID = 1;
+
+constexpr int kMinInterval = 150;
+constexpr int kMaxInterval = 3000;
+constexpr int kDefaultInterval = 230;
+constexpr DWORD kVkC = 'C';
+
+const wchar_t kWndClass[] = L"TripleCopyHiddenWindow";
+const wchar_t kMutexName[] = L"Local\\TripleCopy.SingleInstance";
+const wchar_t kConfigName[] = L"TripleCopy.ini";
+
+enum MenuId {
+    IDM_ENABLE = 40001,
+    IDM_SETTINGS = 40002,
+    IDM_RELOAD = 40003,
+    IDM_OPEN_DIR = 40004,
+    IDM_EXIT = 40005,
+};
+
+struct Config {
+    bool enabled = true;
+    int intervalMs = kDefaultInterval;
+    bool collapseSpaces = true;
+    bool trimSpaces = false;
+    triplecopy::Replacements replacements;
+
+    bool operator==(const Config& o) const {
+        return enabled == o.enabled && intervalMs == o.intervalMs &&
+               collapseSpaces == o.collapseSpaces && trimSpaces == o.trimSpaces &&
+               replacements == o.replacements;
+    }
+    bool operator!=(const Config& o) const { return !(*this == o); }
+};
+
+HINSTANCE g_inst = nullptr;
+HWND g_hwnd = nullptr;
+HHOOK g_hook = nullptr;
+UINT g_msgTaskbarCreated = 0;
+
+std::wstring g_exeDir;
+std::wstring g_iniPath;
+std::string g_lastSaved;
+
+Config g_cfg;
+
+bool g_cDown = false;
+int g_pressCount = 0;
+ULONGLONG g_lastPressTick = 0;
+DWORD g_triggerSeq = 0;
+int g_waitMs = 0;
+bool g_dialogOpen = false;
+
+// ---------------------------------------------------------------- utilities
+
+std::wstring GetExeDir() {
+    std::wstring buf(MAX_PATH, L'\0');
+    for (;;) {
+        DWORD n = GetModuleFileNameW(nullptr, &buf[0], static_cast<DWORD>(buf.size()));
+        if (n == 0) return L".";
+        if (n < buf.size() - 1) {
+            buf.resize(n);
+            break;
+        }
+        if (buf.size() >= 32768) {
+            buf.resize(n);
+            break;
+        }
+        buf.resize(buf.size() * 2);
+    }
+    size_t pos = buf.find_last_of(L"\\/");
+    return pos == std::wstring::npos ? std::wstring(L".") : buf.substr(0, pos);
+}
+
+std::wstring WinErrorText(DWORD err) {
+    wchar_t* buf = nullptr;
+    DWORD n = FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM |
+                                 FORMAT_MESSAGE_IGNORE_INSERTS,
+                             nullptr, err, 0, reinterpret_cast<LPWSTR>(&buf), 0, nullptr);
+    std::wstring s = (n && buf) ? std::wstring(buf, n) : (L"错误代码 " + std::to_wstring(err));
+    if (buf) LocalFree(buf);
+    while (!s.empty() && (s.back() == L'\r' || s.back() == L'\n' || s.back() == L' ')) s.pop_back();
+    return s;
+}
+
+std::wstring Utf8ToWide(const std::string& s) {
+    if (s.empty()) return std::wstring();
+    const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    if (n <= 0) return std::wstring();
+    std::wstring w(static_cast<size_t>(n), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), &w[0], n);
+    return w;
+}
+
+std::string WideToUtf8(const std::wstring& w) {
+    if (w.empty()) return std::string();
+    const int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0,
+                                      nullptr, nullptr);
+    if (n <= 0) return std::string();
+    std::string s(static_cast<size_t>(n), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), &s[0], n, nullptr, nullptr);
+    return s;
+}
+
+// ---------------------------------------------------------------- config
+
+void TrimAscii(std::string& s) {
+    size_t a = 0, b = s.size();
+    while (a < b && (s[a] == ' ' || s[a] == '\t')) ++a;
+    while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t')) --b;
+    if (a > 0 || b < s.size()) s = s.substr(a, b - a);
+}
+
+bool EqualsNoCase(const std::string& a, const char* b) {
+    const size_t n = std::strlen(b);
+    if (a.size() != n) return false;
+    for (size_t i = 0; i < n; ++i) {
+        unsigned char x = static_cast<unsigned char>(a[i]);
+        unsigned char y = static_cast<unsigned char>(b[i]);
+        if (x >= 'A' && x <= 'Z') x = static_cast<unsigned char>(x + 32);
+        if (y >= 'A' && y <= 'Z') y = static_cast<unsigned char>(y + 32);
+        if (x != y) return false;
+    }
+    return true;
+}
+
+bool ParseBool(const std::string& v, bool& out) {
+    if (v == "1" || EqualsNoCase(v, "true") || EqualsNoCase(v, "yes") || EqualsNoCase(v, "on")) {
+        out = true;
+        return true;
+    }
+    if (v == "0" || EqualsNoCase(v, "false") || EqualsNoCase(v, "no") || EqualsNoCase(v, "off")) {
+        out = false;
+        return true;
+    }
+    return false;
+}
+
+bool ReadSmallFile(const std::wstring& path, std::string& data) {
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+
+    LARGE_INTEGER size{};
+    if (!GetFileSizeEx(h, &size) || size.QuadPart < 0 || size.QuadPart > 64 * 1024) {
+        CloseHandle(h);
+        return false;
+    }
+    data.assign(static_cast<size_t>(size.QuadPart), '\0');
+    DWORD read = 0;
+    if (size.QuadPart > 0 &&
+        (!ReadFile(h, &data[0], static_cast<DWORD>(size.QuadPart), &read, nullptr) ||
+         read != static_cast<DWORD>(size.QuadPart))) {
+        CloseHandle(h);
+        return false;
+    }
+    CloseHandle(h);
+    data.resize(read);
+    return true;
+}
+
+// Returns false only when the file cannot be read. Missing keys keep defaults.
+bool LoadConfig(const std::wstring& path, Config& cfg) {
+    std::string raw;
+    if (!ReadSmallFile(path, raw)) return false;
+
+    cfg = Config{};
+    size_t pos = 0;
+    if (raw.size() >= 3 && static_cast<unsigned char>(raw[0]) == 0xEF &&
+        static_cast<unsigned char>(raw[1]) == 0xBB && static_cast<unsigned char>(raw[2]) == 0xBF) {
+        pos = 3;
+    }
+
+    bool inReplace = false;
+    while (pos <= raw.size()) {
+        size_t eol = raw.find('\n', pos);
+        if (eol == std::string::npos) eol = raw.size();
+        std::string line = raw.substr(pos, eol - pos);
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        TrimAscii(line);
+
+        if (!line.empty() && line[0] == '[' && line.back() == ']' &&
+            line.find('=') == std::string::npos) {
+            inReplace = EqualsNoCase(line, "[Replace]");
+        } else if (!line.empty()) {
+            size_t eq = line.find('=');
+            if (inReplace) {
+                // Inside [Replace], every "src=dst" line is a mapping, even if the
+                // character is ';', '#' or '['. The '=' character is written "==dst".
+                std::string key, val;
+                if (line.size() >= 2 && line[0] == '=' && line[1] == '=') {
+                    key = "=";
+                    val = line.substr(2);
+                } else if (eq != std::string::npos) {
+                    key = line.substr(0, eq);
+                    val = line.substr(eq + 1);
+                }
+                if (!key.empty()) {
+                    TrimAscii(key);
+                    TrimAscii(val);
+                    const std::wstring wk = Utf8ToWide(key);
+                    const std::wstring wv = Utf8ToWide(val);
+                    if (wk.size() == 1 && cfg.replacements.size() < 256) {
+                        bool found = false;
+                        for (auto& kv : cfg.replacements) {
+                            if (kv.first == wk[0]) {
+                                kv.second = wv;
+                                found = true;
+                                break;
+                            }
+                        }
+                        if (!found) cfg.replacements.emplace_back(wk[0], wv);
+                    }
+                }
+            } else if (line[0] != ';' && line[0] != '#' && eq != std::string::npos) {
+                std::string key = line.substr(0, eq);
+                std::string val = line.substr(eq + 1);
+                TrimAscii(key);
+                TrimAscii(val);
+
+                if (EqualsNoCase(key, "Enabled")) {
+                    bool b;
+                    if (ParseBool(val, b)) cfg.enabled = b;
+                } else if (EqualsNoCase(key, "IntervalMs")) {
+                    char* end = nullptr;
+                    long n = std::strtol(val.c_str(), &end, 10);
+                    if (end != val.c_str() && *end == '\0' && n >= kMinInterval && n <= kMaxInterval) {
+                        cfg.intervalMs = static_cast<int>(n);
+                    }
+                } else if (EqualsNoCase(key, "CollapseSpaces")) {
+                    bool b;
+                    if (ParseBool(val, b)) cfg.collapseSpaces = b;
+                } else if (EqualsNoCase(key, "TrimSpaces")) {
+                    bool b;
+                    if (ParseBool(val, b)) cfg.trimSpaces = b;
+                }
+            }
+        }
+
+        if (eol == raw.size()) break;
+        pos = eol + 1;
+    }
+    return true;
+}
+
+std::string SerializeConfig(const Config& c) {
+    std::string s;
+    s += "[General]\r\n";
+    s += "Enabled=";
+    s += c.enabled ? "1" : "0";
+    s += "\r\nIntervalMs=";
+    s += std::to_string(c.intervalMs);
+    s += "\r\nCollapseSpaces=";
+    s += c.collapseSpaces ? "1" : "0";
+    s += "\r\nTrimSpaces=";
+    s += c.trimSpaces ? "1" : "0";
+    if (!c.replacements.empty()) {
+        s += "\r\n[Replace]\r\n";
+        for (const auto& kv : c.replacements) {
+            s += WideToUtf8(std::wstring(1, kv.first));
+            s += "=";
+            s += WideToUtf8(kv.second);
+            s += "\r\n";
+        }
+    } else {
+        s += "\r\n";
+    }
+    return s;
+}
+
+// Writes only when the serialized settings differ from the last known file state.
+bool SaveConfig(const Config& c, std::wstring& err) {
+    const std::string text = SerializeConfig(c);
+    if (text == g_lastSaved) return true;
+
+    const std::wstring tmp = g_iniPath + L".tmp";
+    HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        err = WinErrorText(GetLastError());
+        return false;
+    }
+
+    DWORD written = 0;
+    BOOL ok = WriteFile(h, text.data(), static_cast<DWORD>(text.size()), &written, nullptr);
+    if (ok && written == text.size()) ok = FlushFileBuffers(h);
+    const DWORD writeErr = ok ? 0 : GetLastError();
+    CloseHandle(h);
+
+    if (!ok || written != text.size()) {
+        DeleteFileW(tmp.c_str());
+        err = WinErrorText(writeErr ? writeErr : ERROR_WRITE_FAULT);
+        return false;
+    }
+    if (!MoveFileExW(tmp.c_str(), g_iniPath.c_str(),
+                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        const DWORD moveErr = GetLastError();
+        DeleteFileW(tmp.c_str());
+        err = WinErrorText(moveErr);
+        return false;
+    }
+
+    g_lastSaved = text;
+    return true;
+}
+
+// ---------------------------------------------------------------- tray
+
+std::wstring TrayTip() {
+    return g_cfg.enabled ? L"TripleCopy：三连 Ctrl+C 整理文本（已启用）"
+                         : L"TripleCopy：三连 Ctrl+C 整理文本（已暂停）";
+}
+
+bool AddTrayIcon() {
+    NOTIFYICONDATAW nid{};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = g_hwnd;
+    nid.uID = TRAY_ID;
+    nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    nid.uCallbackMessage = WM_TRAYICON;
+    nid.hIcon = static_cast<HICON>(LoadImageW(g_inst, MAKEINTRESOURCEW(IDI_APP), IMAGE_ICON,
+                                              GetSystemMetrics(SM_CXSMICON),
+                                              GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR));
+    if (!nid.hIcon) nid.hIcon = LoadIconW(g_inst, MAKEINTRESOURCEW(IDI_APP));
+    const std::wstring tip = TrayTip();
+    lstrcpynW(nid.szTip, tip.c_str(), ARRAYSIZE(nid.szTip));
+    return Shell_NotifyIconW(NIM_ADD, &nid) != FALSE;
+}
+
+void UpdateTrayTip() {
+    NOTIFYICONDATAW nid{};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = g_hwnd;
+    nid.uID = TRAY_ID;
+    nid.uFlags = NIF_TIP;
+    const std::wstring tip = TrayTip();
+    lstrcpynW(nid.szTip, tip.c_str(), ARRAYSIZE(nid.szTip));
+    Shell_NotifyIconW(NIM_MODIFY, &nid);
+}
+
+void RemoveTrayIcon() {
+    NOTIFYICONDATAW nid{};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = g_hwnd;
+    nid.uID = TRAY_ID;
+    Shell_NotifyIconW(NIM_DELETE, &nid);
+}
+
+// ---------------------------------------------------------------- clipboard
+
+bool OpenClipboardWithRetry() {
+    for (int i = 0; i < 10; ++i) {
+        if (OpenClipboard(g_hwnd)) return true;
+        Sleep(10);
+    }
+    return false;
+}
+
+void ProcessClipboard() {
+    if (!OpenClipboardWithRetry()) return;
+
+    const DWORD seq = GetClipboardSequenceNumber();
+    std::wstring text;
+    bool hasText = false;
+    if (HANDLE hData = GetClipboardData(CF_UNICODETEXT)) {
+        if (const wchar_t* p = static_cast<const wchar_t*>(GlobalLock(hData))) {
+            const SIZE_T maxChars = GlobalSize(hData) / sizeof(wchar_t);
+            size_t len = 0;
+            while (len < maxChars && p[len] != L'\0') ++len;
+            text.assign(p, len);
+            GlobalUnlock(hData);
+            hasText = true;
+        }
+    }
+    // Release the clipboard before doing any work so large texts cannot block other apps.
+    CloseClipboard();
+    if (!hasText) return;
+
+    const std::wstring out = triplecopy::TransformText(text, g_cfg.collapseSpaces,
+                                                       g_cfg.trimSpaces, g_cfg.replacements);
+    if (out == text) return;
+
+    // Do not overwrite the clipboard if another application changed it meanwhile.
+    if (GetClipboardSequenceNumber() != seq) return;
+
+    const size_t bytes = (out.size() + 1) * sizeof(wchar_t);
+    HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+    if (!hMem) return;
+    void* dst = GlobalLock(hMem);
+    if (!dst) {
+        GlobalFree(hMem);
+        return;
+    }
+    std::memcpy(dst, out.c_str(), bytes);
+    GlobalUnlock(hMem);
+
+    if (!OpenClipboardWithRetry()) {
+        GlobalFree(hMem);
+        return;
+    }
+    if (GetClipboardSequenceNumber() != seq || !EmptyClipboard()) {
+        CloseClipboard();
+        GlobalFree(hMem);
+        return;
+    }
+    if (!SetClipboardData(CF_UNICODETEXT, hMem)) GlobalFree(hMem);
+    CloseClipboard();
+}
+
+// ---------------------------------------------------------------- trigger
+
+void OnCtrlCPressed() {
+    if (!g_cfg.enabled || g_dialogOpen) return;
+
+    const ULONGLONG now = GetTickCount64();
+    if (g_pressCount > 0 && now - g_lastPressTick <= static_cast<ULONGLONG>(g_cfg.intervalMs)) {
+        ++g_pressCount;
+    } else {
+        g_pressCount = 1;
+    }
+    g_lastPressTick = now;
+
+    if (g_pressCount >= 3) {
+        g_pressCount = 0;
+        g_triggerSeq = GetClipboardSequenceNumber();
+        g_waitMs = 0;
+        SetTimer(g_hwnd, TIMER_CLIPBOARD, 80, nullptr);
+    }
+}
+
+bool IsModifierKey(DWORD vk) {
+    switch (vk) {
+        case VK_CONTROL: case VK_LCONTROL: case VK_RCONTROL:
+        case VK_SHIFT: case VK_LSHIFT: case VK_RSHIFT:
+        case VK_MENU: case VK_LMENU: case VK_RMENU:
+        case VK_LWIN: case VK_RWIN:
+            return true;
+        default:
+            return false;
+    }
+}
+
+LRESULT CALLBACK KeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
+    if (nCode == HC_ACTION) {
+        const auto* k = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lParam);
+        if (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN) {
+            if (k->vkCode == kVkC) {
+                // Ignore auto-repeat while C is held down.
+                if (!(k->flags & LLKHF_UP) && !g_cDown) {
+                    g_cDown = true;
+                    const bool ctrlDown = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+                    const bool altDown = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
+                    if (ctrlDown && !altDown) {
+                        OnCtrlCPressed();
+                    } else {
+                        g_pressCount = 0;
+                    }
+                }
+            } else if (!IsModifierKey(k->vkCode)) {
+                g_pressCount = 0;  // any other key breaks the consecutive sequence
+            }
+        } else if (wParam == WM_KEYUP || wParam == WM_SYSKEYUP) {
+            if (k->vkCode == kVkC) g_cDown = false;
+        }
+    }
+    return CallNextHookEx(nullptr, nCode, wParam, lParam);
+}
+
+// ---------------------------------------------------------------- settings UI
+
+void ApplyConfig(const Config& nc, bool persist, HWND owner) {
+    const bool changed = (nc != g_cfg);
+    g_cfg = nc;
+    g_pressCount = 0;
+
+    if (persist && changed) {
+        std::wstring err;
+        if (!SaveConfig(g_cfg, err)) {
+            const std::wstring msg = L"设置已生效，但无法写入配置文件：\n" + g_iniPath +
+                                     L"\n\n" + err;
+            MessageBoxW(owner ? owner : g_hwnd, msg.c_str(), L"TripleCopy",
+                        MB_ICONWARNING | MB_OK);
+        }
+    }
+    UpdateTrayTip();
+}
+
+void ReloadConfigFromDisk() {
+    Config nc;
+    if (LoadConfig(g_iniPath, nc)) {
+        g_lastSaved = SerializeConfig(nc);
+    } else {
+        nc = Config{};
+        g_lastSaved.clear();
+    }
+    g_cfg = nc;
+    g_pressCount = 0;
+    UpdateTrayTip();
+}
+
+std::wstring ReplacementsToText(const triplecopy::Replacements& list) {
+    std::wstring text;
+    for (size_t i = 0; i < list.size(); ++i) {
+        if (i) text += L"\r\n";
+        text.push_back(list[i].first);
+        text += L"=";
+        text += list[i].second;
+    }
+    return text;
+}
+
+void FillDialogDefaults(HWND hDlg, const Config& c) {
+    CheckDlgButton(hDlg, IDC_ENABLED, c.enabled ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(hDlg, IDC_COLLAPSE, c.collapseSpaces ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(hDlg, IDC_TRIM, c.trimSpaces ? BST_CHECKED : BST_UNCHECKED);
+    SetDlgItemInt(hDlg, IDC_INTERVAL, c.intervalMs, FALSE);
+    SetDlgItemTextW(hDlg, IDC_REPLACE, ReplacementsToText(c.replacements).c_str());
+}
+
+// Parses "src=dst" lines from the dialog. Returns false and sets `badLine` on error.
+bool ParseReplacementsText(const std::wstring& text, triplecopy::Replacements& out,
+                           std::wstring& badLine) {
+    out.clear();
+    size_t pos = 0;
+    while (pos <= text.size()) {
+        size_t eol = text.find(L'\n', pos);
+        if (eol == std::wstring::npos) eol = text.size();
+        std::wstring line = text.substr(pos, eol - pos);
+        while (!line.empty() && (line.back() == L'\r' || line.back() == L' ' || line.back() == L'\t')) {
+            line.pop_back();
+        }
+        size_t a = 0;
+        while (a < line.size() && (line[a] == L' ' || line[a] == L'\t')) ++a;
+        line.erase(0, a);
+
+        if (!line.empty()) {
+            std::wstring key, val;
+            if (line.size() >= 2 && line[0] == L'=' && line[1] == L'=') {
+                key = L"=";
+                val = line.substr(2);
+            } else {
+                const size_t eq = line.find(L'=');
+                if (eq == std::wstring::npos) {
+                    badLine = line;
+                    return false;
+                }
+                key = line.substr(0, eq);
+                val = line.substr(eq + 1);
+            }
+            while (!key.empty() && (key.back() == L' ' || key.back() == L'\t')) key.pop_back();
+            if (key.size() != 1 || out.size() >= 256) {
+                badLine = line;
+                return false;
+            }
+            bool found = false;
+            for (auto& kv : out) {
+                if (kv.first == key[0]) {
+                    kv.second = val;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) out.emplace_back(key[0], val);
+        }
+        if (eol == text.size()) break;
+        pos = eol + 1;
+    }
+    return true;
+}
+
+INT_PTR CALLBACK SettingsProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+        case WM_INITDIALOG: {
+            g_dialogOpen = true;
+            const auto* c = reinterpret_cast<const Config*>(lParam);
+            FillDialogDefaults(hDlg, *c);
+            SendDlgItemMessageW(hDlg, IDC_INTERVAL, EM_SETLIMITTEXT, 4, 0);
+
+            RECT rc{};
+            GetWindowRect(hDlg, &rc);
+            const int w = rc.right - rc.left;
+            const int h = rc.bottom - rc.top;
+            const int x = (GetSystemMetrics(SM_CXSCREEN) - w) / 2;
+            const int y = (GetSystemMetrics(SM_CYSCREEN) - h) / 2;
+            SetWindowPos(hDlg, nullptr, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            return TRUE;
+        }
+        case WM_COMMAND:
+            switch (LOWORD(wParam)) {
+                case IDOK: {
+                    BOOL ok = FALSE;
+                    const UINT interval = GetDlgItemInt(hDlg, IDC_INTERVAL, &ok, FALSE);
+                    if (!ok || interval < static_cast<UINT>(kMinInterval) ||
+                        interval > static_cast<UINT>(kMaxInterval)) {
+                        const std::wstring msg = L"连按间隔请输入 " + std::to_wstring(kMinInterval) +
+                                                 L"–" + std::to_wstring(kMaxInterval) +
+                                                 L" 之间的整数（毫秒）。";
+                        MessageBoxW(hDlg, msg.c_str(), L"TripleCopy", MB_ICONINFORMATION | MB_OK);
+                        SetFocus(GetDlgItem(hDlg, IDC_INTERVAL));
+                        SendDlgItemMessageW(hDlg, IDC_INTERVAL, EM_SETSEL, 0, -1);
+                        return TRUE;
+                    }
+                    const int replaceLen = GetWindowTextLengthW(GetDlgItem(hDlg, IDC_REPLACE));
+                    std::wstring replaceText(static_cast<size_t>(replaceLen) + 1, L'\0');
+                    GetDlgItemTextW(hDlg, IDC_REPLACE, &replaceText[0],
+                                    static_cast<int>(replaceText.size()));
+                    replaceText.resize(static_cast<size_t>(replaceLen));
+                    triplecopy::Replacements reps;
+                    std::wstring badLine;
+                    if (!ParseReplacementsText(replaceText, reps, badLine)) {
+                        const std::wstring msg =
+                            L"自定义替换格式有误：\n" + badLine +
+                            L"\n\n每行应为「原字符=替换文本」，原字符只能是一个字符；"
+                            L"替换文本留空表示删除该字符。";
+                        MessageBoxW(hDlg, msg.c_str(), L"TripleCopy", MB_ICONINFORMATION | MB_OK);
+                        SetFocus(GetDlgItem(hDlg, IDC_REPLACE));
+                        return TRUE;
+                    }
+                    Config nc;
+                    nc.enabled = IsDlgButtonChecked(hDlg, IDC_ENABLED) == BST_CHECKED;
+                    nc.intervalMs = static_cast<int>(interval);
+                    nc.collapseSpaces = IsDlgButtonChecked(hDlg, IDC_COLLAPSE) == BST_CHECKED;
+                    nc.trimSpaces = IsDlgButtonChecked(hDlg, IDC_TRIM) == BST_CHECKED;
+                    nc.replacements = reps;
+                    g_dialogOpen = false;
+                    ApplyConfig(nc, true, hDlg);
+                    EndDialog(hDlg, IDOK);
+                    return TRUE;
+                }
+                case IDCANCEL:
+                    g_dialogOpen = false;
+                    EndDialog(hDlg, IDCANCEL);
+                    return TRUE;
+                case IDC_DEFAULTS:
+                    FillDialogDefaults(hDlg, Config{});
+                    return TRUE;
+            }
+            break;
+        case WM_CLOSE:
+            g_dialogOpen = false;
+            EndDialog(hDlg, IDCANCEL);
+            return TRUE;
+        case WM_DESTROY:
+            g_dialogOpen = false;
+            break;
+    }
+    return FALSE;
+}
+
+void ShowSettings() {
+    if (g_dialogOpen) return;
+    g_pressCount = 0;
+    DialogBoxParamW(g_inst, MAKEINTRESOURCEW(IDD_SETTINGS), g_hwnd, SettingsProc,
+                    reinterpret_cast<LPARAM>(&g_cfg));
+    g_dialogOpen = false;
+}
+
+void HandleMenuCommand(int cmd) {
+    switch (cmd) {
+        case IDM_ENABLE: {
+            Config nc = g_cfg;
+            nc.enabled = !nc.enabled;
+            ApplyConfig(nc, true, g_hwnd);
+            break;
+        }
+        case IDM_SETTINGS:
+            ShowSettings();
+            break;
+        case IDM_RELOAD:
+            ReloadConfigFromDisk();
+            break;
+        case IDM_OPEN_DIR:
+            ShellExecuteW(g_hwnd, L"open", g_exeDir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            break;
+        case IDM_EXIT:
+            DestroyWindow(g_hwnd);
+            break;
+    }
+}
+
+void ShowTrayMenu() {
+    POINT pt{};
+    GetCursorPos(&pt);
+
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+    AppendMenuW(menu, MF_STRING | (g_cfg.enabled ? MF_CHECKED : 0), IDM_ENABLE, L"启用文本整理");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, IDM_SETTINGS, L"设置...");
+    AppendMenuW(menu, MF_STRING, IDM_RELOAD, L"重新加载配置");
+    AppendMenuW(menu, MF_STRING, IDM_OPEN_DIR, L"打开程序目录");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, IDM_EXIT, L"退出");
+
+    SetForegroundWindow(g_hwnd);
+    const int cmd = TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y,
+                                   0, g_hwnd, nullptr);
+    PostMessageW(g_hwnd, WM_NULL, 0, 0);
+    DestroyMenu(menu);
+
+    if (cmd != 0) HandleMenuCommand(cmd);
+}
+
+// ---------------------------------------------------------------- window
+
+LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (g_msgTaskbarCreated != 0 && msg == g_msgTaskbarCreated) {
+        AddTrayIcon();
+        return 0;
+    }
+
+    switch (msg) {
+        case WM_TRAYICON:
+            if (lParam == WM_LBUTTONDBLCLK) {
+                ShowSettings();
+            } else if (lParam == WM_RBUTTONUP || lParam == WM_CONTEXTMENU) {
+                ShowTrayMenu();
+            }
+            return 0;
+
+        case WM_OPEN_SETTINGS:
+            ShowSettings();
+            return 0;
+
+        case WM_TIMER:
+            if (wParam == TIMER_CLIPBOARD) {
+                const DWORD seq = GetClipboardSequenceNumber();
+                if (seq == g_triggerSeq) {
+                    if (g_waitMs < 600) {
+                        g_waitMs += 60;
+                        SetTimer(hwnd, TIMER_CLIPBOARD, 60, nullptr);
+                    } else {
+                        // No new clipboard content arrived; the copy probably did not happen.
+                        KillTimer(hwnd, TIMER_CLIPBOARD);
+                    }
+                } else {
+                    KillTimer(hwnd, TIMER_CLIPBOARD);
+                    ProcessClipboard();
+                }
+            }
+            return 0;
+
+        case WM_CLOSE:
+            DestroyWindow(hwnd);
+            return 0;
+
+        case WM_DESTROY:
+            KillTimer(hwnd, TIMER_CLIPBOARD);
+            RemoveTrayIcon();
+            PostQuitMessage(0);
+            return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+}  // namespace
+
+int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
+    g_inst = hInst;
+
+    HANDLE mutex = CreateMutexW(nullptr, FALSE, kMutexName);
+    if (mutex && GetLastError() == ERROR_ALREADY_EXISTS) {
+        if (HWND existing = FindWindowW(kWndClass, nullptr)) {
+            PostMessageW(existing, WM_OPEN_SETTINGS, 0, 0);
+        }
+        CloseHandle(mutex);
+        return 0;
+    }
+
+    g_exeDir = GetExeDir();
+    g_iniPath = g_exeDir + L"\\" + kConfigName;
+
+    // Read config once at startup. Never write unless the user changes a setting.
+    if (LoadConfig(g_iniPath, g_cfg)) {
+        g_lastSaved = SerializeConfig(g_cfg);
+    } else {
+        g_cfg = Config{};
+        g_lastSaved.clear();
+    }
+
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = WndProc;
+    wc.hInstance = hInst;
+    wc.hIcon = LoadIconW(hInst, MAKEINTRESOURCEW(IDI_APP));
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.lpszClassName = kWndClass;
+    if (!RegisterClassExW(&wc)) {
+        if (mutex) CloseHandle(mutex);
+        return 1;
+    }
+
+    g_hwnd = CreateWindowExW(0, kWndClass, L"TripleCopy", WS_OVERLAPPEDWINDOW, 0, 0, 0, 0,
+                             nullptr, nullptr, hInst, nullptr);
+    if (!g_hwnd) {
+        if (mutex) CloseHandle(mutex);
+        return 1;
+    }
+
+    g_msgTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
+    AddTrayIcon();
+
+    g_hook = SetWindowsHookExW(WH_KEYBOARD_LL, KeyboardProc, hInst, 0);
+
+    MSG msg{};
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    if (g_hook) UnhookWindowsHookEx(g_hook);
+    if (mutex) CloseHandle(mutex);
+    return static_cast<int>(msg.wParam);
+}
