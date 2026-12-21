@@ -61,7 +61,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int) {
     wc.hInstance = hInst;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
-    wc.lpszClassName = L"TripleCopyTestSource";
+    wc.lpszClassName = L"ClipReplaceTestSource";
     RegisterClassExW(&wc);
     HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"CopySource", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
                                 120, 120, 620, 340, nullptr, nullptr, hInst, nullptr);

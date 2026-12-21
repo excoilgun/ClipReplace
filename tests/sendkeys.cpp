@@ -20,7 +20,7 @@ static void SendKeyCombo(WORD mod, WORD key) {
 int wmain(int argc, wchar_t** argv) {
     const int count = argc > 1 ? _wtoi(argv[1]) : 3;
     const int gap = argc > 2 ? _wtoi(argv[2]) : 100;
-    if (HWND h = FindWindowW(L"TripleCopyTestSource", nullptr)) {
+    if (HWND h = FindWindowW(L"ClipReplaceTestSource", nullptr)) {
         SetForegroundWindow(h);
         Sleep(150);
     }

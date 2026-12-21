@@ -25,11 +25,13 @@ constexpr int kMaxInterval = 3000;
 constexpr int kDefaultInterval = 230;
 constexpr DWORD kVkC = 'C';
 
-const wchar_t kWndClass[] = L"TripleCopyHiddenWindow";
-const wchar_t kMutexName[] = L"Local\\TripleCopy.SingleInstance";
-const wchar_t kConfigName[] = L"TripleCopy.ini";
+const wchar_t kWndClass[] = L"ClipReplaceHiddenWindow";
+const wchar_t kMutexName[] = L"Local\\ClipReplace.SingleInstance";
+const wchar_t kConfigName[] = L"ClipReplace.ini";
+const wchar_t kLegacyConfigName[] = L"TripleCopy.ini";
 const wchar_t kRunKeyPath[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-const wchar_t kRunValueName[] = L"TripleCopy";
+const wchar_t kRunValueName[] = L"ClipReplace";
+const wchar_t kLegacyRunValueName[] = L"TripleCopy";
 
 enum MenuId {
     IDM_ENABLE = 40001,
@@ -118,28 +120,67 @@ std::wstring AutoStartCommand() {
     return L"\"" + GetExePath() + L"\"";
 }
 
-// True only when the startup entry exists and points to this executable.
-bool IsAutoStartEnabled() {
+bool ReadRunValue(const wchar_t* name, std::wstring& out) {
     HKEY key = nullptr;
     if (RegOpenKeyExW(HKEY_CURRENT_USER, kRunKeyPath, 0, KEY_QUERY_VALUE, &key) != ERROR_SUCCESS) {
         return false;
     }
     DWORD type = 0;
     DWORD size = 0;
-    LONG r = RegQueryValueExW(key, kRunValueName, nullptr, &type, nullptr, &size);
+    LONG r = RegQueryValueExW(key, name, nullptr, &type, nullptr, &size);
     if (r != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ) ||
         size <= sizeof(wchar_t) || size > 33000 * sizeof(wchar_t)) {
         RegCloseKey(key);
         return false;
     }
     std::wstring val(size / sizeof(wchar_t), L'\0');
-    r = RegQueryValueExW(key, kRunValueName, nullptr, &type,
-                         reinterpret_cast<BYTE*>(&val[0]), &size);
+    r = RegQueryValueExW(key, name, nullptr, &type, reinterpret_cast<BYTE*>(&val[0]), &size);
     RegCloseKey(key);
     if (r != ERROR_SUCCESS) return false;
     val.resize(wcsnlen(val.c_str(), val.size()));
+    out = val;
+    return true;
+}
+
+void DeleteRunValue(const wchar_t* name) {
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, kRunKeyPath, 0, KEY_SET_VALUE, &key) != ERROR_SUCCESS) {
+        return;
+    }
+    RegDeleteValueW(key, name);
+    RegCloseKey(key);
+}
+
+// True only when the startup entry exists and points to this executable.
+bool IsAutoStartEnabled() {
+    std::wstring val;
+    if (!ReadRunValue(kRunValueName, val)) return false;
     const std::wstring cmd = AutoStartCommand();
     return CompareStringOrdinal(val.c_str(), -1, cmd.c_str(), -1, TRUE) == CSTR_EQUAL;
+}
+
+bool SetAutoStart(bool enable, std::wstring& err);
+
+// Moves the startup entry from the old "TripleCopy" name when the old exe
+// lived in the same directory as this one.
+void MigrateLegacyAutoStart() {
+    std::wstring oldCmd;
+    if (!ReadRunValue(kLegacyRunValueName, oldCmd)) return;
+
+    std::wstring path = oldCmd;
+    if (path.size() >= 2 && path.front() == L'"' && path.back() == L'"') {
+        path = path.substr(1, path.size() - 2);
+    }
+    const size_t slash = path.find_last_of(L"\\/");
+    if (slash == std::wstring::npos) return;
+    const std::wstring oldDir = path.substr(0, slash);
+    if (CompareStringOrdinal(oldDir.c_str(), -1, g_exeDir.c_str(), -1, TRUE) != CSTR_EQUAL) return;
+
+    if (!IsAutoStartEnabled()) {
+        std::wstring err;
+        if (!SetAutoStart(true, err)) return;
+    }
+    DeleteRunValue(kLegacyRunValueName);
 }
 
 bool SetAutoStart(bool enable, std::wstring& err) {
@@ -404,8 +445,8 @@ bool SaveConfig(const Config& c, std::wstring& err) {
 // ---------------------------------------------------------------- tray
 
 std::wstring TrayTip() {
-    return g_cfg.enabled ? L"TripleCopy：三连 Ctrl+C 整理文本（已启用）"
-                         : L"TripleCopy：三连 Ctrl+C 整理文本（已暂停）";
+    return g_cfg.enabled ? L"ClipReplace：三连 Ctrl+C 整理文本（已启用）"
+                         : L"ClipReplace：三连 Ctrl+C 整理文本（已暂停）";
 }
 
 bool AddTrayIcon() {
@@ -575,16 +616,21 @@ void ApplyConfig(const Config& nc, bool persist, HWND owner) {
         if (!SaveConfig(g_cfg, err)) {
             const std::wstring msg = L"设置已生效，但无法写入配置文件：\n" + g_iniPath +
                                      L"\n\n" + err;
-            MessageBoxW(owner ? owner : g_hwnd, msg.c_str(), L"TripleCopy",
+            MessageBoxW(owner ? owner : g_hwnd, msg.c_str(), L"ClipReplace",
                         MB_ICONWARNING | MB_OK);
         }
     }
     UpdateTrayTip();
 }
 
+bool LoadConfigWithFallback(const std::wstring& path, Config& cfg) {
+    if (LoadConfig(path, cfg)) return true;
+    return LoadConfig(g_exeDir + L"\\" + kLegacyConfigName, cfg);
+}
+
 void ReloadConfigFromDisk() {
     Config nc;
-    if (LoadConfig(g_iniPath, nc)) {
+    if (LoadConfigWithFallback(g_iniPath, nc)) {
         g_lastSaved = SerializeConfig(nc);
     } else {
         nc = Config{};
@@ -694,7 +740,7 @@ INT_PTR CALLBACK SettingsProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM lParam)
                         const std::wstring msg = L"连按间隔请输入 " + std::to_wstring(kMinInterval) +
                                                  L"–" + std::to_wstring(kMaxInterval) +
                                                  L" 之间的整数（毫秒）。";
-                        MessageBoxW(hDlg, msg.c_str(), L"TripleCopy", MB_ICONINFORMATION | MB_OK);
+                        MessageBoxW(hDlg, msg.c_str(), L"ClipReplace", MB_ICONINFORMATION | MB_OK);
                         SetFocus(GetDlgItem(hDlg, IDC_INTERVAL));
                         SendDlgItemMessageW(hDlg, IDC_INTERVAL, EM_SETSEL, 0, -1);
                         return TRUE;
@@ -711,7 +757,7 @@ INT_PTR CALLBACK SettingsProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM lParam)
                             L"自定义替换格式有误：\n" + badLine +
                             L"\n\n每行应为「原字符=替换文本」，原字符只能是一个字符；"
                             L"替换文本留空表示删除该字符。";
-                        MessageBoxW(hDlg, msg.c_str(), L"TripleCopy", MB_ICONINFORMATION | MB_OK);
+                        MessageBoxW(hDlg, msg.c_str(), L"ClipReplace", MB_ICONINFORMATION | MB_OK);
                         SetFocus(GetDlgItem(hDlg, IDC_REPLACE));
                         return TRUE;
                     }
@@ -731,7 +777,7 @@ INT_PTR CALLBACK SettingsProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM lParam)
                         if (!SetAutoStart(wantAutoStart, err)) {
                             const std::wstring msg =
                                 L"无法修改开机自启动设置：\n" + err;
-                            MessageBoxW(hDlg, msg.c_str(), L"TripleCopy",
+                            MessageBoxW(hDlg, msg.c_str(), L"ClipReplace",
                                         MB_ICONWARNING | MB_OK);
                         }
                     }
@@ -779,7 +825,7 @@ void HandleMenuCommand(int cmd) {
             std::wstring err;
             if (!SetAutoStart(enable, err)) {
                 const std::wstring msg = L"无法修改开机自启动设置：\n" + err;
-                MessageBoxW(g_hwnd, msg.c_str(), L"TripleCopy", MB_ICONWARNING | MB_OK);
+                MessageBoxW(g_hwnd, msg.c_str(), L"ClipReplace", MB_ICONWARNING | MB_OK);
             }
             break;
         }
@@ -893,12 +939,14 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     g_iniPath = g_exeDir + L"\\" + kConfigName;
 
     // Read config once at startup. Never write unless the user changes a setting.
-    if (LoadConfig(g_iniPath, g_cfg)) {
+    if (LoadConfigWithFallback(g_iniPath, g_cfg)) {
         g_lastSaved = SerializeConfig(g_cfg);
     } else {
         g_cfg = Config{};
         g_lastSaved.clear();
     }
+
+    MigrateLegacyAutoStart();
 
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
@@ -912,7 +960,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         return 1;
     }
 
-    g_hwnd = CreateWindowExW(0, kWndClass, L"TripleCopy", WS_OVERLAPPEDWINDOW, 0, 0, 0, 0,
+    g_hwnd = CreateWindowExW(0, kWndClass, L"ClipReplace", WS_OVERLAPPEDWINDOW, 0, 0, 0, 0,
                              nullptr, nullptr, hInst, nullptr);
     if (!g_hwnd) {
         if (mutex) CloseHandle(mutex);

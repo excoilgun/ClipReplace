@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity version="1.2.0.0" processorArchitecture="*" name="TripleCopy" type="win32"/>
-  <description>TripleCopy</description>
+  <assemblyIdentity version="1.3.0.0" processorArchitecture="*" name="ClipReplace" type="win32"/>
+  <description>ClipReplace</description>
   <dependency>
     <dependentAssembly>
       <assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0"

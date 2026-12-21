@@ -1,8 +1,12 @@
-# TripleCopy
+# ClipReplace
 
-轻量 Windows 托盘小工具：连续快速按 3 次 `Ctrl+C`，自动把剪贴板里的文本整理成干净的英文半角格式。
+[简体中文](#简体中文) | [English](#english)
 
-## 功能
+## 简体中文
+
+轻量 Windows 托盘小工具：连续快速按 3 次 `Ctrl+C`，自动替换并整理剪贴板里的文本，使其成为干净的英文半角格式。
+
+### 功能
 
 - 托盘常驻，无主窗口；右键托盘图标打开菜单，双击图标打开设置。
 - 连续按 3 次 `Ctrl+C`（相邻两次间隔不超过设定值，默认 230 ms）触发整理；第 3 次复制照常完成，随后处理剪贴板。
@@ -16,30 +20,30 @@
 - 单实例运行：再次启动 exe 会直接打开已运行实例的设置窗口。
 - 支持开机自动启动：开启后登录 Windows 时自动运行到托盘，写入当前用户启动项，无需管理员权限。
 
-## 使用
+### 使用
 
-1. 运行 `TripleCopy.exe`，托盘出现蓝色剪贴板图标。
+1. 运行 `ClipReplace.exe`，托盘出现蓝色剪贴板图标。
 2. 在任意程序里连续按 3 次 `Ctrl+C`。
 3. 右键托盘图标：
    - **启用文本整理**：勾选切换启用/暂停，切换后立即保存到配置。
    - **开机自动启动**：勾选切换是否随 Windows 登录自动启动，无需管理员权限。
    - **设置...**：开关功能、设置连按间隔（150–3000 毫秒）、合并连续空格、去除首尾空格、编辑自定义替换映射，可恢复默认。
-   - **重新加载配置**：从磁盘重新读取 `TripleCopy.ini`，不写盘。
+   - **重新加载配置**：从磁盘重新读取 `ClipReplace.ini`，不写盘。
    - **打开程序目录**：在资源管理器中打开 exe 所在文件夹。
    - **退出**：移除托盘图标并退出。
 
-## 开机自动启动
+### 开机自动启动
 
 在设置窗口勾选「开机自动启动（当前用户，无需管理员权限）」，或在托盘菜单点击「开机自动启动」，即可在下次登录 Windows 时自动运行（直接启动到托盘，不弹出窗口）。
 
-- 实现方式：在当前用户注册表启动项 `HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run` 中写入名为 `TripleCopy` 的字符串值，内容为带引号的当前 exe 完整路径（例如 `"D:\Tools\TripleCopy.exe"`）。只影响当前用户，不需要管理员权限，也不会改动系统级启动项。
+- 实现方式：在当前用户注册表启动项 `HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run` 中写入名为 `ClipReplace` 的字符串值，内容为带引号的当前 exe 完整路径（例如 `"D:\Tools\ClipReplace.exe"`）。只影响当前用户，不需要管理员权限，也不会改动系统级启动项。
 - 取消勾选或再次点击菜单项即删除该注册表值，立即生效。
-- 该状态不保存在 `TripleCopy.ini` 中，以注册表为准；程序启动时和打开设置窗口时会读取实际状态。
+- 该状态不保存在 `ClipReplace.ini` 中，以注册表为准；程序启动时和打开设置窗口时会读取实际状态。
 - 只有启动项指向当前 exe 时才算已开启。如果移动了 exe 的位置，旧启动项会失效并显示为未开启，重新勾选一次即可更新为当前路径。
 
-## 配置文件
+### 配置文件
 
-配置文件固定为 **exe 同目录下的 `TripleCopy.ini`**，格式为：
+配置文件固定为 **exe 同目录下的 `ClipReplace.ini`**，格式为：
 
 ```ini
 [General]
@@ -73,13 +77,19 @@ TrimSpaces=0
 
 - 启动时只读取配置，**不会创建或改写配置文件**；没有配置文件时直接使用默认值。
 - 只有在设置窗口点「确定」且内容确实发生变化，或在托盘菜单切换启用状态时，才会写入一次。
-- 写入时先写 `TripleCopy.ini.tmp` 并刷新，再原子替换 `TripleCopy.ini`；内容未变化时直接跳过写盘。
+- 写入时先写 `ClipReplace.ini.tmp` 并刷新，再原子替换 `ClipReplace.ini`；内容未变化时直接跳过写盘。
 - 配置缺失、为空或部分键非法时，对应项回退到默认值，其余有效项照常生效。
 - 开机自启动状态不写入本文件，保存在当前用户注册表中（见上一节）。
 - 手工添加的注释、未知键在首次重写时会被丢弃（配置文件会被规范化为上表内容）；`[Replace]` 的顺序会保留。
 - 如果 exe 所在目录不可写（例如放在 `Program Files` 下且没有权限），设置仍会在本次运行中生效，同时弹窗提示写入失败；如需持久化配置，请把 exe 放到可写目录。
 
-## 构建
+### 从 TripleCopy 升级
+
+- 首次启动时如果没有 `ClipReplace.ini`，会自动读取同目录的旧 `TripleCopy.ini`；改动设置后保存为 `ClipReplace.ini`，旧文件保留不动。
+- 如果旧的 `TripleCopy` 开机启动项指向同目录的 `TripleCopy.exe`，会自动迁移为 `ClipReplace` 并指向当前 exe，无需重新设置。
+- 确认无误后可以直接删除旧的 `TripleCopy.exe`。
+
+### 构建
 
 在 Linux 上使用 MinGW-w64 交叉编译（Windows 10/11 x64，无额外运行库依赖）：
 
@@ -95,7 +105,7 @@ x86_64-w64-mingw32-g++ -Os -s -std=c++17 -Wall -Wextra -mwindows -municode \
   -ffunction-sections -fdata-sections -fno-exceptions -fno-rtti \
   -static -static-libgcc -static-libstdc++ -Wl,--gc-sections \
   -Isrc src/main.cpp src/text_transform.cpp build/res.o \
-  -o build/TripleCopy.exe -luser32 -lshell32 -lgdi32 -ladvapi32
+  -o build/ClipReplace.exe -luser32 -lshell32 -lgdi32 -ladvapi32
 ```
 
 文本转换逻辑的单元测试（可在 Linux 本机直接编译运行）：
@@ -105,7 +115,7 @@ g++ -std=c++17 -O2 -Wall -Wextra tests/test_transform.cpp src/text_transform.cpp
 ./test_transform
 ```
 
-## 目录结构
+### 目录结构
 
 ```
 src/main.cpp            托盘、键盘钩子、剪贴板、配置与设置窗口
@@ -119,6 +129,137 @@ build/build-mingw.sh    MinGW-w64 构建脚本
 tests/                  文本规则单元测试与 Wine 端到端测试辅助程序
 ```
 
-## 许可证
+### 许可证
 
 GPL-3.0，见 `LICENSE`。
+
+## English
+
+A lightweight Windows tray utility: press `Ctrl+C` three times quickly to automatically replace and clean up the clipboard text into plain half-width ASCII.
+
+### Features
+
+- Lives in the system tray with no main window. Right-click the tray icon to open the menu; double-click it to open settings.
+- Press `Ctrl+C` three times in a row (the gap between presses must not exceed the configured value, 230 ms by default) to trigger cleanup. The third copy completes normally, and the clipboard is processed right after.
+- Cleanup rules:
+  1. Latin accented letters from Portuguese, Spanish and other languages are converted to their plain English counterparts: `á→a`, `é→e`, `í→i`, `ó→o`, `ú→u`, `ã→a`, `õ→o`, `ç→c`, `ñ→n`, `ü→u`, `ß→ss`, `æ→ae`, `œ→oe`, etc., preserving case; `¡→!`, `¿→?`, `º→o`, `ª→a`; combining diacritical marks (such as `a` + U+0301) are removed.
+  2. Full-width characters and punctuation are converted to half-width: `Ａ→A`, `１→1`, `！→!`, `？→?`, `，→,`, `。→.`, `；→;`, `：→:`, `（）→()`, `【】→[]`, `《》→<>`, `「」→""`, `『』→''`, full-width space → space, curly quotes → straight quotes, em dash → `-`, ellipsis → `...`, etc.
+  3. Consecutive spaces are collapsed into one (can be disabled); leading and trailing spaces can be trimmed (opt-in, off by default).
+  4. Custom character replacement mappings are supported: add `source=replacement` lines in the settings window or the config file. Custom replacements take precedence over the built-in rules; an empty replacement deletes the character.
+- If the cleaned text is identical to the original, the clipboard is not rewritten. Non-text clipboard content (for example, an image only) is ignored.
+- Pressing any other non-modifier key breaks the consecutive-press count; `Ctrl+Alt+C` (including AltGr) does not count as a trigger.
+- Single instance: launching the exe again opens the settings window of the running instance.
+- Auto-start on login: when enabled, starts to the tray after you sign in to Windows, using the current user's startup entry and requiring no administrator rights.
+
+### Usage
+
+1. Run `ClipReplace.exe`; a blue clipboard icon appears in the tray.
+2. In any application, press `Ctrl+C` three times in a row.
+3. Right-click the tray icon:
+   - **Enable text cleanup**: toggle cleanup on or off; the change is saved immediately.
+   - **Start with Windows**: toggle auto-start on login; no administrator rights required.
+   - **Settings...**: enable or disable the tool, set the press interval (150–3000 ms), collapse consecutive spaces, trim leading/trailing spaces, edit custom replacement mappings, and restore defaults.
+   - **Reload config**: re-read `ClipReplace.ini` from disk without writing.
+   - **Open program folder**: open the folder containing the exe in Explorer.
+   - **Exit**: remove the tray icon and exit.
+
+### Auto-start on login
+
+Check **Start with Windows (current user, no administrator rights)** in the settings window, or click **Start with Windows** in the tray menu, and ClipReplace will start automatically the next time you sign in to Windows (directly to the tray, with no window shown).
+
+- How it works: writes a string value named `ClipReplace` under `HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run`, containing the full path of the current exe in quotes (for example `"D:\Tools\ClipReplace.exe"`). It affects only the current user, requires no administrator rights, and does not touch machine-wide startup entries.
+- Unchecking the option or clicking the menu item again deletes the registry value immediately.
+- This state is not stored in `ClipReplace.ini`; the registry is the source of truth. The actual state is read at startup and when the settings window is opened.
+- The entry only counts as enabled when it points to the current exe. If you move the exe, the old entry is treated as disabled; enable it again to update it to the current path.
+
+### Configuration file
+
+The configuration file is always **`ClipReplace.ini` in the same folder as the exe**, in this format:
+
+```ini
+[General]
+Enabled=1
+IntervalMs=230
+CollapseSpaces=1
+TrimSpaces=0
+
+[Replace]
+€=EUR
+→=->
+×=
+```
+
+| Key | Default | Description |
+|---|---|---|
+| `Enabled` | `1` | Whether triple `Ctrl+C` cleanup is enabled; accepts `1/0`, `true/false`, `yes/no`, `on/off` |
+| `IntervalMs` | `230` | Maximum gap between consecutive `Ctrl+C` presses in milliseconds; valid range 150–3000, out-of-range or invalid values fall back to the default |
+| `CollapseSpaces` | `1` | Whether to collapse consecutive spaces into one |
+| `TrimSpaces` | `0` | Whether to trim leading and trailing spaces from the cleaned text |
+
+The optional `[Replace]` section defines custom character replacements, one `source=replacement` per line:
+
+- The left side must be a single character (UTF-8); the right side can be any text. An empty replacement deletes that character.
+- To replace `=` itself, write `==replacement` (for example `==EQ` turns `=` into `EQ`). Inside `[Replace]`, characters such as `;`, `#` and `[` can be used directly at the start of a line as the source character.
+- Custom replacements take precedence over the built-in rules: for example, with `á=AA`, `Olá` becomes `OlAA` rather than `Ola`. Consecutive spaces in the replacement result are still collapsed according to `CollapseSpaces`.
+- If there is no `[Replace]` section or it is empty, only the built-in rules apply.
+- The same format is used in the multi-line box in the settings window; invalid lines show a message and prevent saving.
+
+Write behavior:
+
+- At startup the config is only read; **the file is never created or modified**. Defaults are used when no config file exists.
+- The file is written only when you click **OK** in the settings window and something actually changed, or when you toggle the enabled state from the tray menu.
+- Writes go to `ClipReplace.ini.tmp`, are flushed, and then atomically replace `ClipReplace.ini`; nothing is written when the content is unchanged.
+- If the config is missing, empty, or has invalid keys, those entries fall back to defaults while other valid entries still apply.
+- The auto-start state is not stored in this file; it lives in the current user's registry (see above).
+- Comments and unknown keys added by hand are dropped on the first rewrite (the file is normalized to the keys above); the order of `[Replace]` entries is preserved.
+- If the exe folder is not writable (for example, `Program Files` without permission), settings still apply for the current session and a warning dialog reports the write failure. Put the exe in a writable folder to persist settings.
+
+### Upgrading from TripleCopy
+
+- On first start, if `ClipReplace.ini` does not exist, the old `TripleCopy.ini` in the same folder is read automatically. After you change a setting, it is saved as `ClipReplace.ini`; the old file is left untouched.
+- If the old `TripleCopy` startup entry points to `TripleCopy.exe` in the same folder, it is migrated automatically to `ClipReplace` pointing at the current exe, with no need to re-enable it.
+- Once everything works, the old `TripleCopy.exe` can be deleted.
+
+### Building
+
+Cross-compile on Linux with MinGW-w64 (Windows 10/11 x64, no extra runtime dependencies):
+
+```bash
+bash build/build-mingw.sh
+```
+
+Or run the steps manually:
+
+```bash
+x86_64-w64-mingw32-windres -c 65001 -I src -I res src/app.rc -O coff -o build/res.o
+x86_64-w64-mingw32-g++ -Os -s -std=c++17 -Wall -Wextra -mwindows -municode \
+  -ffunction-sections -fdata-sections -fno-exceptions -fno-rtti \
+  -static -static-libgcc -static-libstdc++ -Wl,--gc-sections \
+  -Isrc src/main.cpp src/text_transform.cpp build/res.o \
+  -o build/ClipReplace.exe -luser32 -lshell32 -lgdi32 -ladvapi32
+```
+
+Unit tests for the text transformation logic (compile and run directly on Linux):
+
+```bash
+g++ -std=c++17 -O2 -Wall -Wextra tests/test_transform.cpp src/text_transform.cpp -o test_transform
+./test_transform
+```
+
+### Project layout
+
+```
+src/main.cpp            tray, keyboard hook, clipboard, config and settings dialog
+src/text_transform.cpp  text cleanup rules (pure C++, no platform dependencies)
+src/text_transform.h
+src/app.rc              icon, settings dialog, version info and manifest resources
+src/resource.h
+res/app.ico             application icon (multiple sizes, 16–256)
+res/app.manifest        Common Controls v6 and DPI awareness
+build/build-mingw.sh    MinGW-w64 build script
+tests/                  unit tests for text rules and Wine end-to-end test helpers
+```
+
+### License
+
+GPL-3.0, see `LICENSE`.

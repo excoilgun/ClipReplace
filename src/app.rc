@@ -7,7 +7,7 @@ IDI_APP ICON "app.ico"
 
 IDD_SETTINGS DIALOGEX 0, 0, 250, 278
 STYLE DS_SETFONT | DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
-CAPTION "TripleCopy 设置"
+CAPTION "ClipReplace 设置"
 FONT 9, "Microsoft YaHei UI"
 BEGIN
     CONTROL         "启用三连 Ctrl+C 文本整理", IDC_ENABLED, "Button",
@@ -27,15 +27,15 @@ BEGIN
     EDITTEXT        IDC_REPLACE, 20, 162, 210, 58,
                     ES_MULTILINE | ES_AUTOVSCROLL | ES_AUTOHSCROLL | ES_WANTRETURN | WS_VSCROLL | WS_TABSTOP
     LTEXT           "自定义替换优先于内置规则；变音字符转英文，全角转半角。", IDC_STATIC, 12, 233, 226, 10
-    LTEXT           "配置保存在程序同目录的 TripleCopy.ini，仅在设置改动时写入。", IDC_STATIC, 12, 244, 226, 10
+    LTEXT           "配置保存在程序同目录的 ClipReplace.ini，仅在设置改动时写入。", IDC_STATIC, 12, 244, 226, 10
     PUSHBUTTON      "恢复默认", IDC_DEFAULTS, 12, 262, 52, 14
     DEFPUSHBUTTON   "确定", IDOK, 138, 262, 48, 14
     PUSHBUTTON      "取消", IDCANCEL, 190, 262, 48, 14
 END
 
 1 VERSIONINFO
-FILEVERSION     1,2,0,0
-PRODUCTVERSION  1,2,0,0
+FILEVERSION     1,3,0,0
+PRODUCTVERSION  1,3,0,0
 FILEFLAGSMASK   0x3fL
 FILEFLAGS       0x0L
 FILEOS          0x40004L
@@ -47,13 +47,13 @@ BEGIN
         BLOCK "040904b0"
         BEGIN
             VALUE "CompanyName",      "excoilgun"
-            VALUE "FileDescription",  "TripleCopy - triple Ctrl+C text cleaner"
-            VALUE "FileVersion",      "1.2.0"
-            VALUE "InternalName",     "TripleCopy"
+            VALUE "FileDescription",  "ClipReplace - triple Ctrl+C clipboard text cleaner"
+            VALUE "FileVersion",      "1.3.0"
+            VALUE "InternalName",     "ClipReplace"
             VALUE "LegalCopyright",   "Copyright (C) 2026 excoilgun"
-            VALUE "OriginalFilename", "TripleCopy.exe"
-            VALUE "ProductName",      "TripleCopy"
-            VALUE "ProductVersion",   "1.2.0"
+            VALUE "OriginalFilename", "ClipReplace.exe"
+            VALUE "ProductName",      "ClipReplace"
+            VALUE "ProductVersion",   "1.3.0"
         END
     END
     BLOCK "VarFileInfo"
