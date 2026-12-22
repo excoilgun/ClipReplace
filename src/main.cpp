@@ -3,7 +3,10 @@
 
 #include <windows.h>
 #include <shellapi.h>
+#include <objidl.h>
+#include <gdiplus.h>
 
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -18,6 +21,7 @@ namespace {
 constexpr UINT WM_TRAYICON = WM_APP + 1;
 constexpr UINT WM_OPEN_SETTINGS = WM_APP + 2;
 constexpr UINT_PTR TIMER_CLIPBOARD = 1;
+constexpr UINT_PTR TIMER_NOTIFY = 2;
 constexpr UINT TRAY_ID = 1;
 
 constexpr int kMinInterval = 150;
@@ -32,6 +36,10 @@ const wchar_t kLegacyConfigName[] = L"TripleCopy.ini";
 const wchar_t kRunKeyPath[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const wchar_t kRunValueName[] = L"ClipReplace";
 const wchar_t kLegacyRunValueName[] = L"TripleCopy";
+const wchar_t kToastClass[] = L"ClipReplaceToast";
+
+constexpr DWORD kToastDurationMs = 1000;
+constexpr DWORD kToastFadeMs = 110;
 
 enum MenuId {
     IDM_ENABLE = 40001,
@@ -47,12 +55,13 @@ struct Config {
     int intervalMs = kDefaultInterval;
     bool collapseSpaces = true;
     bool trimSpaces = false;
+    bool notify = true;
     triplecopy::Replacements replacements;
 
     bool operator==(const Config& o) const {
         return enabled == o.enabled && intervalMs == o.intervalMs &&
                collapseSpaces == o.collapseSpaces && trimSpaces == o.trimSpaces &&
-               replacements == o.replacements;
+               notify == o.notify && replacements == o.replacements;
     }
     bool operator!=(const Config& o) const { return !(*this == o); }
 };
@@ -74,6 +83,16 @@ ULONGLONG g_lastPressTick = 0;
 DWORD g_triggerSeq = 0;
 int g_waitMs = 0;
 bool g_dialogOpen = false;
+
+HWND g_toast = nullptr;
+HDC g_toastDC = nullptr;
+HBITMAP g_toastBmp = nullptr;
+HBITMAP g_toastOldBmp = nullptr;
+void* g_toastBits = nullptr;
+SIZE g_toastSize{};
+POINT g_toastPos{};
+DWORD g_toastStart = 0;
+ULONG_PTR g_gdiplusToken = 0;
 
 // ---------------------------------------------------------------- utilities
 
@@ -371,6 +390,9 @@ bool LoadConfig(const std::wstring& path, Config& cfg) {
                 } else if (EqualsNoCase(key, "TrimSpaces")) {
                     bool b;
                     if (ParseBool(val, b)) cfg.trimSpaces = b;
+                } else if (EqualsNoCase(key, "Notify")) {
+                    bool b;
+                    if (ParseBool(val, b)) cfg.notify = b;
                 }
             }
         }
@@ -392,6 +414,8 @@ std::string SerializeConfig(const Config& c) {
     s += c.collapseSpaces ? "1" : "0";
     s += "\r\nTrimSpaces=";
     s += c.trimSpaces ? "1" : "0";
+    s += "\r\nNotify=";
+    s += c.notify ? "1" : "0";
     if (!c.replacements.empty()) {
         s += "\r\n[Replace]\r\n";
         for (const auto& kv : c.replacements) {
@@ -484,6 +508,232 @@ void RemoveTrayIcon() {
     Shell_NotifyIconW(NIM_DELETE, &nid);
 }
 
+// ---------------------------------------------------------------- notification
+
+void EnsureGdiplus() {
+    if (g_gdiplusToken != 0) return;
+    Gdiplus::GdiplusStartupInput input;
+    Gdiplus::GdiplusStartup(&g_gdiplusToken, &input, nullptr);
+}
+
+void FreeToastBuffers() {
+    if (g_toastDC) {
+        if (g_toastOldBmp) SelectObject(g_toastDC, g_toastOldBmp);
+        DeleteDC(g_toastDC);
+        g_toastDC = nullptr;
+        g_toastOldBmp = nullptr;
+    }
+    if (g_toastBmp) {
+        DeleteObject(g_toastBmp);
+        g_toastBmp = nullptr;
+    }
+    g_toastBits = nullptr;
+    g_toastSize = {};
+}
+
+void AddRoundRect(Gdiplus::GraphicsPath& path, const Gdiplus::RectF& r, float radius) {
+    const float d = radius * 2.0f;
+    path.AddArc(r.X, r.Y, d, d, 180.0f, 90.0f);
+    path.AddArc(r.X + r.Width - d, r.Y, d, d, 270.0f, 90.0f);
+    path.AddArc(r.X + r.Width - d, r.Y + r.Height - d, d, d, 0.0f, 90.0f);
+    path.AddArc(r.X, r.Y + r.Height - d, d, d, 90.0f, 90.0f);
+    path.CloseFigure();
+}
+
+void RenderToast(const std::wstring& subtitle) {
+    HDC screenDC = GetDC(nullptr);
+    if (!screenDC) return;
+
+    const int dpi = GetDeviceCaps(screenDC, LOGPIXELSX);
+    const float scale = (dpi > 0 ? dpi : 96) / 96.0f;
+    const int cardW = static_cast<int>(std::lround(240 * scale));
+    const int cardH = static_cast<int>(std::lround(56 * scale));
+    const int shadow = static_cast<int>(std::lround(8 * scale));
+    const int margin = static_cast<int>(std::lround(20 * scale));
+    const int w = cardW + shadow * 2;
+    const int h = cardH + shadow * 2;
+
+    if (g_toastDC && (g_toastSize.cx != w || g_toastSize.cy != h)) FreeToastBuffers();
+    if (!g_toastDC) {
+        g_toastDC = CreateCompatibleDC(screenDC);
+        BITMAPINFO bmi{};
+        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bmi.bmiHeader.biWidth = w;
+        bmi.bmiHeader.biHeight = -h;
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+        g_toastBmp = CreateDIBSection(screenDC, &bmi, DIB_RGB_COLORS, &g_toastBits, nullptr, 0);
+        if (!g_toastBmp) {
+            DeleteDC(g_toastDC);
+            g_toastDC = nullptr;
+            ReleaseDC(nullptr, screenDC);
+            return;
+        }
+        g_toastOldBmp = static_cast<HBITMAP>(SelectObject(g_toastDC, g_toastBmp));
+        g_toastSize = {w, h};
+    }
+    ReleaseDC(nullptr, screenDC);
+
+    POINT cursor{};
+    GetCursorPos(&cursor);
+    HMONITOR mon = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    RECT work{};
+    if (mon && GetMonitorInfoW(mon, &mi)) {
+        work = mi.rcWork;
+    } else {
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+    }
+    g_toastPos.x = work.right - margin - cardW - shadow;
+    g_toastPos.y = work.bottom - margin - cardH - shadow;
+    if (g_toastPos.x < work.left) g_toastPos.x = work.left;
+    if (g_toastPos.y < work.top) g_toastPos.y = work.top;
+
+    {
+        Gdiplus::Bitmap bmp(w, h, w * 4, PixelFormat32bppPARGB,
+                            static_cast<BYTE*>(g_toastBits));
+        Gdiplus::Graphics g(&bmp);
+        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAlias);
+        g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
+        g.Clear(Gdiplus::Color(0, 0, 0, 0));
+
+        const Gdiplus::RectF card(static_cast<float>(shadow), static_cast<float>(shadow),
+                                  static_cast<float>(cardW), static_cast<float>(cardH));
+        const float radius = 12.0f * scale;
+
+        // Soft shadow made of expanding translucent rounded rects.
+        for (int i = 4; i >= 1; --i) {
+            const float grow = i * 1.4f * scale;
+            Gdiplus::RectF sr(card.X - grow, card.Y - grow + 1.0f * scale,
+                              card.Width + grow * 2, card.Height + grow * 2);
+            Gdiplus::GraphicsPath sp;
+            AddRoundRect(sp, sr, radius + grow);
+            Gdiplus::SolidBrush sb(Gdiplus::Color(9, 0, 0, 0));
+            g.FillPath(&sb, &sp);
+        }
+
+        Gdiplus::GraphicsPath cardPath;
+        AddRoundRect(cardPath, card, radius);
+        Gdiplus::SolidBrush cardBrush(Gdiplus::Color(248, 28, 30, 34));
+        g.FillPath(&cardBrush, &cardPath);
+        Gdiplus::Pen borderPen(Gdiplus::Color(36, 255, 255, 255), 1.0f * scale);
+        g.DrawPath(&borderPen, &cardPath);
+
+        // Blue accent circle with a white check mark.
+        const float iconD = 26.0f * scale;
+        const float iconX = card.X + 14.0f * scale;
+        const float iconY = card.Y + (card.Height - iconD) / 2.0f;
+        Gdiplus::LinearGradientBrush iconBrush(
+            Gdiplus::PointF(iconX, iconY), Gdiplus::PointF(iconX + iconD, iconY + iconD),
+            Gdiplus::Color(255, 92, 158, 255), Gdiplus::Color(255, 45, 104, 232));
+        g.FillEllipse(&iconBrush, iconX, iconY, iconD, iconD);
+        Gdiplus::Pen checkPen(Gdiplus::Color(255, 255, 255, 255), 2.2f * scale);
+        checkPen.SetStartCap(Gdiplus::LineCapRound);
+        checkPen.SetEndCap(Gdiplus::LineCapRound);
+        checkPen.SetLineJoin(Gdiplus::LineJoinRound);
+        Gdiplus::PointF pts[3] = {
+            Gdiplus::PointF(iconX + iconD * 0.28f, iconY + iconD * 0.52f),
+            Gdiplus::PointF(iconX + iconD * 0.44f, iconY + iconD * 0.68f),
+            Gdiplus::PointF(iconX + iconD * 0.73f, iconY + iconD * 0.35f),
+        };
+        g.DrawLines(&checkPen, pts, 3);
+
+        const float textX = card.X + 50.0f * scale;
+        const float textW = card.Width - 50.0f * scale - 14.0f * scale;
+        Gdiplus::FontFamily yahei(L"Microsoft YaHei UI");
+        Gdiplus::FontFamily family(yahei.IsAvailable() ? L"Microsoft YaHei UI" : L"Segoe UI");
+        Gdiplus::Font titleFont(&family, 12.5f * scale, Gdiplus::FontStyleBold,
+                                Gdiplus::UnitPixel);
+        Gdiplus::Font bodyFont(&family, 11.5f * scale, Gdiplus::FontStyleRegular,
+                               Gdiplus::UnitPixel);
+        Gdiplus::StringFormat fmt;
+        fmt.SetAlignment(Gdiplus::StringAlignmentNear);
+        fmt.SetLineAlignment(Gdiplus::StringAlignmentNear);
+        fmt.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
+        fmt.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
+        Gdiplus::SolidBrush titleBrush(Gdiplus::Color(255, 246, 247, 250));
+        Gdiplus::SolidBrush bodyBrush(Gdiplus::Color(255, 188, 194, 204));
+        g.DrawString(L"ClipReplace", -1, &titleFont,
+                     Gdiplus::RectF(textX, card.Y + 9.0f * scale, textW, 17.0f * scale), &fmt,
+                     &titleBrush);
+        g.DrawString(subtitle.c_str(), -1, &bodyFont,
+                     Gdiplus::RectF(textX, card.Y + 27.0f * scale, textW, 16.0f * scale), &fmt,
+                     &bodyBrush);
+    }
+}
+
+void PresentToast(BYTE alpha) {
+    if (!g_toast || !g_toastDC) return;
+    POINT src{0, 0};
+    SIZE size{g_toastSize.cx, g_toastSize.cy};
+    BLENDFUNCTION blend{};
+    blend.BlendOp = AC_SRC_OVER;
+    blend.BlendFlags = 0;
+    blend.SourceConstantAlpha = alpha;
+    blend.AlphaFormat = AC_SRC_ALPHA;
+    HDC screenDC = GetDC(nullptr);
+    if (!screenDC) return;
+    UpdateLayeredWindow(g_toast, screenDC, &g_toastPos, &size, g_toastDC, &src, 0, &blend,
+                        ULW_ALPHA);
+    ReleaseDC(nullptr, screenDC);
+}
+
+void UpdateToastAnimation() {
+    const DWORD elapsed = GetTickCount() - g_toastStart;
+    if (elapsed >= kToastDurationMs) {
+        KillTimer(g_toast, TIMER_NOTIFY);
+        ShowWindow(g_toast, SW_HIDE);
+        return;
+    }
+    float t;
+    if (elapsed < kToastFadeMs) {
+        t = static_cast<float>(elapsed) / kToastFadeMs;
+    } else if (elapsed < kToastDurationMs - kToastFadeMs) {
+        t = 1.0f;
+    } else {
+        t = static_cast<float>(kToastDurationMs - elapsed) / kToastFadeMs;
+    }
+    const float smooth = t * t * (3.0f - 2.0f * t);
+    PresentToast(static_cast<BYTE>(smooth * 255.0f + 0.5f));
+}
+
+LRESULT CALLBACK ToastProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (msg == WM_TIMER && wParam == TIMER_NOTIFY) {
+        UpdateToastAnimation();
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+void ShowToast(const std::wstring& subtitle) {
+    if (!g_cfg.notify) return;
+    EnsureGdiplus();
+    if (g_gdiplusToken == 0) return;
+    if (!g_toast) {
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = ToastProc;
+        wc.hInstance = g_inst;
+        wc.lpszClassName = kToastClass;
+        RegisterClassExW(&wc);
+        g_toast = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW |
+                                      WS_EX_NOACTIVATE | WS_EX_TOPMOST,
+                                  kToastClass, L"", WS_POPUP, 0, 0, 0, 0, nullptr, nullptr,
+                                  g_inst, nullptr);
+        if (!g_toast) return;
+    }
+    RenderToast(subtitle);
+    if (!g_toastDC) return;
+    g_toastStart = GetTickCount();
+    PresentToast(0);
+    SetWindowPos(g_toast, HWND_TOPMOST, g_toastPos.x, g_toastPos.y, g_toastSize.cx,
+                 g_toastSize.cy, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    SetTimer(g_toast, TIMER_NOTIFY, 15, nullptr);
+}
+
 // ---------------------------------------------------------------- clipboard
 
 bool OpenClipboardWithRetry() {
@@ -512,21 +762,31 @@ void ProcessClipboard() {
     }
     // Release the clipboard before doing any work so large texts cannot block other apps.
     CloseClipboard();
-    if (!hasText) return;
+    if (!hasText) {
+        ShowToast(L"剪贴板中没有文本");
+        return;
+    }
 
     const std::wstring out = triplecopy::TransformText(text, g_cfg.collapseSpaces,
                                                        g_cfg.trimSpaces, g_cfg.replacements);
-    if (out == text) return;
+    if (out == text) {
+        ShowToast(L"文本无需整理");
+        return;
+    }
 
     // Do not overwrite the clipboard if another application changed it meanwhile.
     if (GetClipboardSequenceNumber() != seq) return;
 
     const size_t bytes = (out.size() + 1) * sizeof(wchar_t);
     HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, bytes);
-    if (!hMem) return;
+    if (!hMem) {
+        ShowToast(L"整理失败：内存不足");
+        return;
+    }
     void* dst = GlobalLock(hMem);
     if (!dst) {
         GlobalFree(hMem);
+        ShowToast(L"整理失败：内存不足");
         return;
     }
     std::memcpy(dst, out.c_str(), bytes);
@@ -534,15 +794,23 @@ void ProcessClipboard() {
 
     if (!OpenClipboardWithRetry()) {
         GlobalFree(hMem);
+        ShowToast(L"整理失败：剪贴板被占用");
         return;
     }
     if (GetClipboardSequenceNumber() != seq || !EmptyClipboard()) {
         CloseClipboard();
         GlobalFree(hMem);
+        ShowToast(L"整理失败：剪贴板被占用");
         return;
     }
-    if (!SetClipboardData(CF_UNICODETEXT, hMem)) GlobalFree(hMem);
+    if (!SetClipboardData(CF_UNICODETEXT, hMem)) {
+        GlobalFree(hMem);
+        CloseClipboard();
+        ShowToast(L"整理失败：无法写入剪贴板");
+        return;
+    }
     CloseClipboard();
+    ShowToast(L"已整理剪贴板文本");
 }
 
 // ---------------------------------------------------------------- trigger
@@ -656,6 +924,7 @@ void FillDialogDefaults(HWND hDlg, const Config& c) {
     CheckDlgButton(hDlg, IDC_ENABLED, c.enabled ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(hDlg, IDC_COLLAPSE, c.collapseSpaces ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(hDlg, IDC_TRIM, c.trimSpaces ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(hDlg, IDC_NOTIFY, c.notify ? BST_CHECKED : BST_UNCHECKED);
     SetDlgItemInt(hDlg, IDC_INTERVAL, c.intervalMs, FALSE);
     SetDlgItemTextW(hDlg, IDC_REPLACE, ReplacementsToText(c.replacements).c_str());
 }
@@ -766,6 +1035,7 @@ INT_PTR CALLBACK SettingsProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM lParam)
                     nc.intervalMs = static_cast<int>(interval);
                     nc.collapseSpaces = IsDlgButtonChecked(hDlg, IDC_COLLAPSE) == BST_CHECKED;
                     nc.trimSpaces = IsDlgButtonChecked(hDlg, IDC_TRIM) == BST_CHECKED;
+                    nc.notify = IsDlgButtonChecked(hDlg, IDC_NOTIFY) == BST_CHECKED;
                     nc.replacements = reps;
                     const bool wantAutoStart =
                         IsDlgButtonChecked(hDlg, IDC_AUTOSTART) == BST_CHECKED;
@@ -914,6 +1184,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
         case WM_DESTROY:
             KillTimer(hwnd, TIMER_CLIPBOARD);
+            if (g_toast) {
+                DestroyWindow(g_toast);
+                g_toast = nullptr;
+            }
+            FreeToastBuffers();
             RemoveTrayIcon();
             PostQuitMessage(0);
             return 0;
@@ -979,6 +1254,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     }
 
     if (g_hook) UnhookWindowsHookEx(g_hook);
+    if (g_gdiplusToken != 0) Gdiplus::GdiplusShutdown(g_gdiplusToken);
     if (mutex) CloseHandle(mutex);
     return static_cast<int>(msg.wParam);
 }

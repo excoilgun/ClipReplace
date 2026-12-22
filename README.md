@@ -19,6 +19,7 @@
 - 按下其他非修饰键会打断连按计数；`Ctrl+Alt+C`（含 AltGr）不计入触发。
 - 单实例运行：再次启动 exe 会直接打开已运行实例的设置窗口。
 - 支持开机自动启动：开启后登录 Windows 时自动运行到托盘，写入当前用户启动项，无需管理员权限。
+- 触发后在屏幕右下角显示小型通知（默认开启，约 1 秒后自动隐藏），自绘圆角卡片、鼠标穿透、不抢焦点。
 
 ### 使用
 
@@ -27,7 +28,7 @@
 3. 右键托盘图标：
    - **启用文本整理**：勾选切换启用/暂停，切换后立即保存到配置。
    - **开机自动启动**：勾选切换是否随 Windows 登录自动启动，无需管理员权限。
-   - **设置...**：开关功能、设置连按间隔（150–3000 毫秒）、合并连续空格、去除首尾空格、编辑自定义替换映射，可恢复默认。
+   - **设置...**：开关功能、设置连按间隔（150–3000 毫秒）、合并连续空格、去除首尾空格、编辑自定义替换映射、开关右下角通知，可恢复默认。
    - **重新加载配置**：从磁盘重新读取 `ClipReplace.ini`，不写盘。
    - **打开程序目录**：在资源管理器中打开 exe 所在文件夹。
    - **退出**：移除托盘图标并退出。
@@ -41,6 +42,14 @@
 - 该状态不保存在 `ClipReplace.ini` 中，以注册表为准；程序启动时和打开设置窗口时会读取实际状态。
 - 只有启动项指向当前 exe 时才算已开启。如果移动了 exe 的位置，旧启动项会失效并显示为未开启，重新勾选一次即可更新为当前路径。
 
+### 通知
+
+触发整理后，会在当前鼠标所在屏幕的右下角显示一个小型通知卡片，约 1 秒后自动隐藏（淡入 110 ms、停留约 780 ms、淡出 110 ms），不拦截鼠标点击，也不会抢走焦点或打断当前操作。
+
+- 通知由程序自行绘制（分层窗口 + GDI+），不调用系统 Toast 通知，不依赖 Windows 通知中心或额外运行库；隐藏时没有可见窗口，也没有持续绘制开销。
+- 通知内容为 `已整理剪贴板文本`、`文本无需整理`、`剪贴板中没有文本`，或整理失败的原因。
+- 可在设置窗口取消勾选「触发后在右下角显示通知」关闭；默认开启，对应配置项为 `Notify`。
+
 ### 配置文件
 
 配置文件固定为 **exe 同目录下的 `ClipReplace.ini`**，格式为：
@@ -51,6 +60,7 @@ Enabled=1
 IntervalMs=230
 CollapseSpaces=1
 TrimSpaces=0
+Notify=1
 
 [Replace]
 €=EUR
@@ -64,6 +74,7 @@ TrimSpaces=0
 | `IntervalMs` | `230` | 相邻两次 `Ctrl+C` 的最大间隔（毫秒），有效范围 150–3000，越界或非法值按默认处理 |
 | `CollapseSpaces` | `1` | 是否把连续空格合并为一个 |
 | `TrimSpaces` | `0` | 是否去除整理后文本的首尾空格 |
+| `Notify` | `1` | 是否在触发后显示右下角通知；`1/0`、`true/false`、`yes/no`、`on/off` 均可 |
 
 `[Replace]` 段（可选）用于自定义字符替换，每行一条 `原字符=替换文本`：
 
@@ -105,7 +116,7 @@ x86_64-w64-mingw32-g++ -Os -s -std=c++17 -Wall -Wextra -mwindows -municode \
   -ffunction-sections -fdata-sections -fno-exceptions -fno-rtti \
   -static -static-libgcc -static-libstdc++ -Wl,--gc-sections \
   -Isrc src/main.cpp src/text_transform.cpp build/res.o \
-  -o build/ClipReplace.exe -luser32 -lshell32 -lgdi32 -ladvapi32
+  -o build/ClipReplace.exe -luser32 -lshell32 -lgdi32 -ladvapi32 -lgdiplus
 ```
 
 文本转换逻辑的单元测试（可在 Linux 本机直接编译运行）：
@@ -150,6 +161,7 @@ A lightweight Windows tray utility: press `Ctrl+C` three times quickly to automa
 - Pressing any other non-modifier key breaks the consecutive-press count; `Ctrl+Alt+C` (including AltGr) does not count as a trigger.
 - Single instance: launching the exe again opens the settings window of the running instance.
 - Auto-start on login: when enabled, starts to the tray after you sign in to Windows, using the current user's startup entry and requiring no administrator rights.
+- Shows a small notification in the bottom-right corner after a trigger (on by default, auto-hides after about 1 second), drawn in-app with rounded corners, mouse click-through and no focus stealing.
 
 ### Usage
 
@@ -158,7 +170,7 @@ A lightweight Windows tray utility: press `Ctrl+C` three times quickly to automa
 3. Right-click the tray icon:
    - **Enable text cleanup**: toggle cleanup on or off; the change is saved immediately.
    - **Start with Windows**: toggle auto-start on login; no administrator rights required.
-   - **Settings...**: enable or disable the tool, set the press interval (150–3000 ms), collapse consecutive spaces, trim leading/trailing spaces, edit custom replacement mappings, and restore defaults.
+   - **Settings...**: enable or disable the tool, set the press interval (150–3000 ms), collapse consecutive spaces, trim leading/trailing spaces, edit custom replacement mappings, toggle the bottom-right notification, and restore defaults.
    - **Reload config**: re-read `ClipReplace.ini` from disk without writing.
    - **Open program folder**: open the folder containing the exe in Explorer.
    - **Exit**: remove the tray icon and exit.
@@ -172,6 +184,14 @@ Check **Start with Windows (current user, no administrator rights)** in the sett
 - This state is not stored in `ClipReplace.ini`; the registry is the source of truth. The actual state is read at startup and when the settings window is opened.
 - The entry only counts as enabled when it points to the current exe. If you move the exe, the old entry is treated as disabled; enable it again to update it to the current path.
 
+### Notifications
+
+After a cleanup is triggered, a small notification card appears in the bottom-right corner of the monitor under the mouse pointer and hides automatically after about 1 second (110 ms fade-in, ~780 ms hold, 110 ms fade-out). It ignores mouse clicks and never steals focus or interrupts what you are doing.
+
+- The card is drawn by the app itself (layered window + GDI+). It does not use system toast notifications and does not depend on the Windows notification center or extra runtimes. When hidden there is no visible window and no ongoing drawing cost.
+- Messages are `已整理剪贴板文本` (clipboard text cleaned), `文本无需整理` (nothing to change), `剪贴板中没有文本` (no text in clipboard), or the reason cleanup failed.
+- Turn it off by unchecking **Show a notification in the bottom-right corner after triggering** in the settings window. It is on by default and stored as `Notify`.
+
 ### Configuration file
 
 The configuration file is always **`ClipReplace.ini` in the same folder as the exe**, in this format:
@@ -182,6 +202,7 @@ Enabled=1
 IntervalMs=230
 CollapseSpaces=1
 TrimSpaces=0
+Notify=1
 
 [Replace]
 €=EUR
@@ -195,6 +216,7 @@ TrimSpaces=0
 | `IntervalMs` | `230` | Maximum gap between consecutive `Ctrl+C` presses in milliseconds; valid range 150–3000, out-of-range or invalid values fall back to the default |
 | `CollapseSpaces` | `1` | Whether to collapse consecutive spaces into one |
 | `TrimSpaces` | `0` | Whether to trim leading and trailing spaces from the cleaned text |
+| `Notify` | `1` | Whether to show the bottom-right notification after a trigger; accepts `1/0`, `true/false`, `yes/no`, `on/off` |
 
 The optional `[Replace]` section defines custom character replacements, one `source=replacement` per line:
 
@@ -236,7 +258,7 @@ x86_64-w64-mingw32-g++ -Os -s -std=c++17 -Wall -Wextra -mwindows -municode \
   -ffunction-sections -fdata-sections -fno-exceptions -fno-rtti \
   -static -static-libgcc -static-libstdc++ -Wl,--gc-sections \
   -Isrc src/main.cpp src/text_transform.cpp build/res.o \
-  -o build/ClipReplace.exe -luser32 -lshell32 -lgdi32 -ladvapi32
+  -o build/ClipReplace.exe -luser32 -lshell32 -lgdi32 -ladvapi32 -lgdiplus
 ```
 
 Unit tests for the text transformation logic (compile and run directly on Linux):
