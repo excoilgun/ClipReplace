@@ -540,14 +540,40 @@ void AddRoundRect(Gdiplus::GraphicsPath& path, const Gdiplus::RectF& r, float ra
     path.CloseFigure();
 }
 
+bool HasCjk(const std::wstring& text) {
+    for (const wchar_t ch : text) {
+        const unsigned cp = static_cast<unsigned>(ch);
+        if ((cp >= 0x2E80 && cp <= 0x9FFF) || (cp >= 0xAC00 && cp <= 0xD7AF) ||
+            (cp >= 0xF900 && cp <= 0xFAFF) || (cp >= 0xFF00 && cp <= 0xFFEF)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Picks the first installed font family from a candidate list. Latin text uses
+// Segoe UI (the Windows shell font) so it matches native UI; CJK text uses
+// Microsoft YaHei UI, which is designed for Simplified Chinese at small sizes.
+const wchar_t* ResolveFamily(const std::wstring& text) {
+    static const wchar_t* const kLatin[] = {L"Segoe UI", L"Tahoma", L"Arial"};
+    static const wchar_t* const kCjk[] = {L"Microsoft YaHei UI", L"Microsoft YaHei",
+                                          L"SimSun"};
+    const wchar_t* const* list = HasCjk(text) ? kCjk : kLatin;
+    for (size_t i = 0; i < 3; ++i) {
+        Gdiplus::FontFamily probe(list[i]);
+        if (probe.IsAvailable()) return list[i];
+    }
+    return list[2];
+}
+
 void RenderToast(const std::wstring& subtitle) {
     HDC screenDC = GetDC(nullptr);
     if (!screenDC) return;
 
     const int dpi = GetDeviceCaps(screenDC, LOGPIXELSX);
     const float scale = (dpi > 0 ? dpi : 96) / 96.0f;
-    const int cardW = static_cast<int>(std::lround(240 * scale));
-    const int cardH = static_cast<int>(std::lround(56 * scale));
+    const int cardW = static_cast<int>(std::lround(252 * scale));
+    const int cardH = static_cast<int>(std::lround(64 * scale));
     const int shadow = static_cast<int>(std::lround(8 * scale));
     const int margin = static_cast<int>(std::lround(20 * scale));
     const int w = cardW + shadow * 2;
@@ -596,13 +622,13 @@ void RenderToast(const std::wstring& subtitle) {
                             static_cast<BYTE*>(g_toastBits));
         Gdiplus::Graphics g(&bmp);
         g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-        g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAlias);
+        g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
         g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
         g.Clear(Gdiplus::Color(0, 0, 0, 0));
 
         const Gdiplus::RectF card(static_cast<float>(shadow), static_cast<float>(shadow),
                                   static_cast<float>(cardW), static_cast<float>(cardH));
-        const float radius = 12.0f * scale;
+        const float radius = 14.0f * scale;
 
         // Soft shadow made of expanding translucent rounded rects.
         for (int i = 4; i >= 1; --i) {
@@ -623,14 +649,14 @@ void RenderToast(const std::wstring& subtitle) {
         g.DrawPath(&borderPen, &cardPath);
 
         // Blue accent circle with a white check mark.
-        const float iconD = 26.0f * scale;
-        const float iconX = card.X + 14.0f * scale;
+        const float iconD = 28.0f * scale;
+        const float iconX = card.X + 15.0f * scale;
         const float iconY = card.Y + (card.Height - iconD) / 2.0f;
         Gdiplus::LinearGradientBrush iconBrush(
             Gdiplus::PointF(iconX, iconY), Gdiplus::PointF(iconX + iconD, iconY + iconD),
             Gdiplus::Color(255, 92, 158, 255), Gdiplus::Color(255, 45, 104, 232));
         g.FillEllipse(&iconBrush, iconX, iconY, iconD, iconD);
-        Gdiplus::Pen checkPen(Gdiplus::Color(255, 255, 255, 255), 2.2f * scale);
+        Gdiplus::Pen checkPen(Gdiplus::Color(255, 255, 255, 255), 2.4f * scale);
         checkPen.SetStartCap(Gdiplus::LineCapRound);
         checkPen.SetEndCap(Gdiplus::LineCapRound);
         checkPen.SetLineJoin(Gdiplus::LineJoinRound);
@@ -641,27 +667,39 @@ void RenderToast(const std::wstring& subtitle) {
         };
         g.DrawLines(&checkPen, pts, 3);
 
-        const float textX = card.X + 50.0f * scale;
-        const float textW = card.Width - 50.0f * scale - 14.0f * scale;
-        Gdiplus::FontFamily yahei(L"Microsoft YaHei UI");
-        Gdiplus::FontFamily family(yahei.IsAvailable() ? L"Microsoft YaHei UI" : L"Segoe UI");
-        Gdiplus::Font titleFont(&family, 12.5f * scale, Gdiplus::FontStyleBold,
+        const float textX = card.X + 54.0f * scale;
+        const float textW = card.Width - 54.0f * scale - 15.0f * scale;
+
+        const std::wstring title = L"ClipReplace";
+        Gdiplus::FontFamily titleFamily(ResolveFamily(title));
+        Gdiplus::FontFamily bodyFamily(ResolveFamily(subtitle));
+        Gdiplus::Font titleFont(&titleFamily, 15.0f * scale, Gdiplus::FontStyleBold,
                                 Gdiplus::UnitPixel);
-        Gdiplus::Font bodyFont(&family, 11.5f * scale, Gdiplus::FontStyleRegular,
+        Gdiplus::Font bodyFont(&bodyFamily, 13.0f * scale, Gdiplus::FontStyleRegular,
                                Gdiplus::UnitPixel);
+
         Gdiplus::StringFormat fmt;
         fmt.SetAlignment(Gdiplus::StringAlignmentNear);
         fmt.SetLineAlignment(Gdiplus::StringAlignmentNear);
         fmt.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
         fmt.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
-        Gdiplus::SolidBrush titleBrush(Gdiplus::Color(255, 246, 247, 250));
-        Gdiplus::SolidBrush bodyBrush(Gdiplus::Color(255, 188, 194, 204));
-        g.DrawString(L"ClipReplace", -1, &titleFont,
-                     Gdiplus::RectF(textX, card.Y + 9.0f * scale, textW, 17.0f * scale), &fmt,
-                     &titleBrush);
+
+        // Measure both lines so the block stays vertically centred at any DPI.
+        const Gdiplus::RectF probe(0, 0, textW, 200.0f * scale);
+        Gdiplus::RectF titleBox, bodyBox;
+        g.MeasureString(title.c_str(), -1, &titleFont, probe, &fmt, &titleBox);
+        g.MeasureString(subtitle.c_str(), -1, &bodyFont, probe, &fmt, &bodyBox);
+        const float gap = 1.0f * scale;
+        const float total = titleBox.Height + gap + bodyBox.Height;
+        float y = card.Y + (card.Height - total) / 2.0f;
+
+        Gdiplus::SolidBrush titleBrush(Gdiplus::Color(255, 250, 251, 253));
+        Gdiplus::SolidBrush bodyBrush(Gdiplus::Color(255, 199, 206, 217));
+        g.DrawString(title.c_str(), -1, &titleFont,
+                     Gdiplus::RectF(textX, y, textW, titleBox.Height), &fmt, &titleBrush);
+        y += titleBox.Height + gap;
         g.DrawString(subtitle.c_str(), -1, &bodyFont,
-                     Gdiplus::RectF(textX, card.Y + 27.0f * scale, textW, 16.0f * scale), &fmt,
-                     &bodyBrush);
+                     Gdiplus::RectF(textX, y, textW, bodyBox.Height), &fmt, &bodyBrush);
     }
 }
 
