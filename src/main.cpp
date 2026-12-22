@@ -38,7 +38,7 @@ const wchar_t kRunValueName[] = L"ClipReplace";
 const wchar_t kLegacyRunValueName[] = L"TripleCopy";
 const wchar_t kToastClass[] = L"ClipReplaceToast";
 
-constexpr DWORD kToastDurationMs = 1000;
+constexpr DWORD kToastDurationMs = 2000;
 constexpr DWORD kToastFadeMs = 110;
 
 enum MenuId {
@@ -553,10 +553,10 @@ bool HasCjk(const std::wstring& text) {
 
 // Picks the first installed font family from a candidate list. Latin text uses
 // Segoe UI (the Windows shell font) so it matches native UI; CJK text uses
-// Microsoft YaHei UI, which is designed for Simplified Chinese at small sizes.
+// Microsoft YaHei, whose slightly heavier strokes read better on dark cards.
 const wchar_t* ResolveFamily(const std::wstring& text) {
     static const wchar_t* const kLatin[] = {L"Segoe UI", L"Tahoma", L"Arial"};
-    static const wchar_t* const kCjk[] = {L"Microsoft YaHei UI", L"Microsoft YaHei",
+    static const wchar_t* const kCjk[] = {L"Microsoft YaHei", L"Microsoft YaHei UI",
                                           L"SimSun"};
     const wchar_t* const* list = HasCjk(text) ? kCjk : kLatin;
     for (size_t i = 0; i < 3; ++i) {

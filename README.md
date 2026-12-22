@@ -19,7 +19,7 @@
 - 按下其他非修饰键会打断连按计数；`Ctrl+Alt+C`（含 AltGr）不计入触发。
 - 单实例运行：再次启动 exe 会直接打开已运行实例的设置窗口。
 - 支持开机自动启动：开启后登录 Windows 时自动运行到托盘，写入当前用户启动项，无需管理员权限。
-- 触发后在屏幕右下角显示小型通知（默认开启，约 1 秒后自动隐藏），自绘圆角卡片、鼠标穿透、不抢焦点。
+- 触发后在屏幕右下角显示小型通知（默认开启，约 2 秒后自动隐藏），自绘圆角卡片、鼠标穿透、不抢焦点。
 
 ### 使用
 
@@ -44,10 +44,10 @@
 
 ### 通知
 
-触发整理后，会在当前鼠标所在屏幕的右下角显示一个小型通知卡片，约 1 秒后自动隐藏（淡入 110 ms、停留约 780 ms、淡出 110 ms），不拦截鼠标点击，也不会抢走焦点或打断当前操作。
+触发整理后，会在当前鼠标所在屏幕的右下角显示一个小型通知卡片，约 2 秒后自动隐藏（淡入 110 ms、停留约 1780 ms、淡出 110 ms），不拦截鼠标点击，也不会抢走焦点或打断当前操作。
 
 - 通知由程序自行绘制（分层窗口 + GDI+），不调用系统 Toast 通知，不依赖 Windows 通知中心或额外运行库；隐藏时没有可见窗口，也没有持续绘制开销。
-- 文字按语言选择系统自带字体：拉丁文字用 `Segoe UI`（Windows 界面字体），中文用 `Microsoft YaHei UI`，缺失时自动回退到 `Tahoma` / `Arial` / `Microsoft YaHei` / `SimSun`；字号随系统 DPI 缩放，排版按实测行高垂直居中。
+- 文字按语言选择系统自带字体：拉丁文字用 `Segoe UI`（Windows 界面字体），中文用 `Microsoft YaHei`（笔画比 UI 版略厚，深色卡片上更清晰），缺失时自动回退到 `Microsoft YaHei UI` / `SimSun`；拉丁字体缺失时回退到 `Tahoma` / `Arial`；字号随系统 DPI 缩放，排版按实测行高垂直居中。
 - 通知内容为 `已整理剪贴板文本`、`文本无需整理`、`剪贴板中没有文本`，或整理失败的原因。
 - 可在设置窗口取消勾选「触发后在右下角显示通知」关闭；默认开启，对应配置项为 `Notify`。
 
@@ -162,7 +162,7 @@ A lightweight Windows tray utility: press `Ctrl+C` three times quickly to automa
 - Pressing any other non-modifier key breaks the consecutive-press count; `Ctrl+Alt+C` (including AltGr) does not count as a trigger.
 - Single instance: launching the exe again opens the settings window of the running instance.
 - Auto-start on login: when enabled, starts to the tray after you sign in to Windows, using the current user's startup entry and requiring no administrator rights.
-- Shows a small notification in the bottom-right corner after a trigger (on by default, auto-hides after about 1 second), drawn in-app with rounded corners, mouse click-through and no focus stealing.
+- Shows a small notification in the bottom-right corner after a trigger (on by default, auto-hides after about 2 seconds), drawn in-app with rounded corners, mouse click-through and no focus stealing.
 
 ### Usage
 
@@ -187,10 +187,10 @@ Check **Start with Windows (current user, no administrator rights)** in the sett
 
 ### Notifications
 
-After a cleanup is triggered, a small notification card appears in the bottom-right corner of the monitor under the mouse pointer and hides automatically after about 1 second (110 ms fade-in, ~780 ms hold, 110 ms fade-out). It ignores mouse clicks and never steals focus or interrupts what you are doing.
+After a cleanup is triggered, a small notification card appears in the bottom-right corner of the monitor under the mouse pointer and hides automatically after about 2 seconds (110 ms fade-in, ~1780 ms hold, 110 ms fade-out). It ignores mouse clicks and never steals focus or interrupts what you are doing.
 
 - The card is drawn by the app itself (layered window + GDI+). It does not use system toast notifications and does not depend on the Windows notification center or extra runtimes. When hidden there is no visible window and no ongoing drawing cost.
-- Text uses built-in Windows fonts chosen per script: `Segoe UI` for Latin text and `Microsoft YaHei UI` for Chinese, falling back to `Tahoma` / `Arial` / `Microsoft YaHei` / `SimSun` when missing. Sizes scale with system DPI and the two lines are centred using measured heights.
+- Text uses built-in Windows fonts chosen per script: `Segoe UI` for Latin text and `Microsoft YaHei` for Chinese (slightly heavier strokes that read better on the dark card), falling back to `Microsoft YaHei UI` / `SimSun`, and `Tahoma` / `Arial` for Latin when missing. Sizes scale with system DPI and the two lines are centred using measured heights.
 - Messages are `已整理剪贴板文本` (clipboard text cleaned), `文本无需整理` (nothing to change), `剪贴板中没有文本` (no text in clipboard), or the reason cleanup failed.
 - Turn it off by unchecking **Show a notification in the bottom-right corner after triggering** in the settings window. It is on by default and stored as `Notify`.
 

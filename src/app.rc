@@ -14,7 +14,7 @@ BEGIN
                     BS_AUTOCHECKBOX | WS_TABSTOP, 12, 10, 200, 12
     CONTROL         "开机自动启动（当前用户，无需管理员权限）", IDC_AUTOSTART, "Button",
                     BS_AUTOCHECKBOX | WS_TABSTOP, 12, 24, 226, 12
-    CONTROL         "触发后在右下角显示通知（1 秒后自动隐藏）", IDC_NOTIFY, "Button",
+    CONTROL         "触发后在右下角显示通知（2 秒后自动隐藏）", IDC_NOTIFY, "Button",
                     BS_AUTOCHECKBOX | WS_TABSTOP, 12, 38, 226, 12
     GROUPBOX        "触发", IDC_STATIC, 12, 54, 226, 44
     LTEXT           "连续 3 次 Ctrl+C 的最大间隔（毫秒）：", IDC_STATIC, 20, 68, 146, 10
@@ -36,8 +36,8 @@ BEGIN
 END
 
 1 VERSIONINFO
-FILEVERSION     1,4,1,0
-PRODUCTVERSION  1,4,1,0
+FILEVERSION     1,5,0,0
+PRODUCTVERSION  1,5,0,0
 FILEFLAGSMASK   0x3fL
 FILEFLAGS       0x0L
 FILEOS          0x40004L
@@ -50,12 +50,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName",      "excoilgun"
             VALUE "FileDescription",  "ClipReplace - triple Ctrl+C clipboard text cleaner"
-            VALUE "FileVersion",      "1.4.1"
+            VALUE "FileVersion",      "1.5.0"
             VALUE "InternalName",     "ClipReplace"
             VALUE "LegalCopyright",   "Copyright (C) 2026 excoilgun"
             VALUE "OriginalFilename", "ClipReplace.exe"
             VALUE "ProductName",      "ClipReplace"
-            VALUE "ProductVersion",   "1.4.1"
+            VALUE "ProductVersion",   "1.5.0"
         END
     END
     BLOCK "VarFileInfo"
