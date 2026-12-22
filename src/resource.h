@@ -13,3 +13,5 @@
 #define IDC_REPLACE      1006
 #define IDC_AUTOSTART    1007
 #define IDC_NOTIFY       1008
+#define IDC_HINT_ESC1    1009
+#define IDC_HINT_ESC2    1010

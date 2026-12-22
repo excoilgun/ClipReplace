@@ -67,6 +67,7 @@ Notify=1
 €=EUR
 →=->
 ×=
+\t=\s
 ```
 
 | 键 | 默认值 | 说明 |
@@ -79,8 +80,21 @@ Notify=1
 
 `[Replace]` 段（可选）用于自定义字符替换，每行一条 `原字符=替换文本`：
 
-- 左侧只能是一个字符（UTF-8），右侧可以是任意文本，留空表示把该字符删除。
+- 左侧只能是一个字符（UTF-8），右侧可以是任意文本，留空表示把该字符删除。原字符不限于字母，标点、符号、制表符、空格等都可以。
 - 要替换 `=` 本身，写成 `==替换文本`（例如 `==EQ` 把 `=` 换成 `EQ`）；`[Replace]` 段内的 `;`、`#`、`[` 等字符可以直接作为原字符写在行首。
+- 控制字符和空白用反斜杠转义书写，写盘和设置窗口里都按转义形式显示：
+
+  | 写法 | 含义 |
+  |---|---|
+  | `\t` | 制表符（Tab） |
+  | `\s` | 空格 |
+  | `\n` | 换行 |
+  | `\r` | 回车 |
+  | `\\` | 反斜杠本身 |
+  | `\xHH` | 其他控制字符，`HH` 为两位十六进制 |
+
+  例如 `\t=\s` 把制表符换成空格，`\t=` 删除制表符，`\s=_` 把空格换成下划线，`==EQ` 或 `\x3D=EQ` 把 `=` 换成 `EQ`。设置窗口里也可以直接粘贴真实的制表符（行首的制表符会被当作原字符，不会当缩进裁掉）。
+- 替换文本首尾的空格同样用 `\s` 表示（例如 `a=\s` 把 `a` 换成空格），直接写在首尾的空格会被当作分隔空白裁掉。
 - 自定义替换优先于内置规则：例如写了 `á=AA`，`Olá` 会整理成 `OlAA`，而不是 `Ola`；替换结果里的连续空格仍会按 `CollapseSpaces` 合并。
 - 文件里没有 `[Replace]` 段或该段为空时，只使用内置规则。
 - 在设置窗口的多行文本框里按同样格式编辑，格式不正确时会提示并阻止保存。
@@ -210,6 +224,7 @@ Notify=1
 €=EUR
 →=->
 ×=
+\t=\s
 ```
 
 | Key | Default | Description |
@@ -222,8 +237,21 @@ Notify=1
 
 The optional `[Replace]` section defines custom character replacements, one `source=replacement` per line:
 
-- The left side must be a single character (UTF-8); the right side can be any text. An empty replacement deletes that character.
+- The left side must be a single character (UTF-8); the right side can be any text. An empty replacement deletes that character. The source is not limited to letters: punctuation, symbols, tabs and spaces all work.
 - To replace `=` itself, write `==replacement` (for example `==EQ` turns `=` into `EQ`). Inside `[Replace]`, characters such as `;`, `#` and `[` can be used directly at the start of a line as the source character.
+- Control characters and whitespace are written with backslash escapes, both in the file and in the settings window:
+
+  | Escape | Meaning |
+  |---|---|
+  | `\t` | tab |
+  | `\s` | space |
+  | `\n` | line feed |
+  | `\r` | carriage return |
+  | `\\` | literal backslash |
+  | `\xHH` | any other control character (`HH` in hex) |
+
+  For example `\t=\s` turns tabs into spaces, `\t=` deletes tabs, `\s=_` turns spaces into underscores, and `==EQ` or `\x3D=EQ` turns `=` into `EQ`. A real tab can also be pasted straight into the settings box (a leading tab is treated as the source character, not as indentation).
+- Leading and trailing spaces in the replacement must be written `\s` (for example `a=\s` replaces `a` with a space); literal spaces at the edges are trimmed as separators.
 - Custom replacements take precedence over the built-in rules: for example, with `á=AA`, `Olá` becomes `OlAA` rather than `Ola`. Consecutive spaces in the replacement result are still collapsed according to `CollapseSpaces`.
 - If there is no `[Replace]` section or it is empty, only the built-in rules apply.
 - The same format is used in the multi-line box in the settings window; invalid lines show a message and prevent saving.

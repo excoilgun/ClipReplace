@@ -316,6 +316,80 @@ bool ReadSmallFile(const std::wstring& path, std::string& data) {
     return true;
 }
 
+// Replacement mappings use a line-based "src=dst" form, so control characters
+// cannot be stored literally. They are written with backslash escapes:
+//   \t tab, \n line feed, \r carriage return, \s space (keys only),
+//   \\ backslash, \xHH any other control character.
+// Unknown escapes are kept verbatim so ordinary backslashes stay intact.
+int HexDigit(wchar_t ch) {
+    if (ch >= L'0' && ch <= L'9') return ch - L'0';
+    if (ch >= L'a' && ch <= L'f') return ch - L'a' + 10;
+    if (ch >= L'A' && ch <= L'F') return ch - L'A' + 10;
+    return -1;
+}
+
+std::wstring EscapeMappingText(const std::wstring& text, bool escapeAllSpaces) {
+    static const wchar_t kHex[] = L"0123456789ABCDEF";
+    std::wstring out;
+    out.reserve(text.size() + 4);
+    for (size_t i = 0; i < text.size(); ++i) {
+        const wchar_t ch = text[i];
+        switch (ch) {
+            case L'\\': out += L"\\\\"; break;
+            case L'\t': out += L"\\t"; break;
+            case L'\n': out += L"\\n"; break;
+            case L'\r': out += L"\\r"; break;
+            case L' ':
+                // Keys escape every space; values only the leading/trailing ones
+                // so "a b" stays readable but " " survives the trim on load.
+                if (escapeAllSpaces || i == 0 || i + 1 == text.size()) out += L"\\s";
+                else out.push_back(L' ');
+                break;
+            default:
+                if (ch < 0x20 || ch == 0x7F) {
+                    out += L"\\x";
+                    out.push_back(kHex[(ch >> 4) & 0xF]);
+                    out.push_back(kHex[ch & 0xF]);
+                } else {
+                    out.push_back(ch);
+                }
+        }
+    }
+    return out;
+}
+
+std::wstring UnescapeMappingText(const std::wstring& text) {
+    std::wstring out;
+    out.reserve(text.size());
+    for (size_t i = 0; i < text.size(); ++i) {
+        const wchar_t ch = text[i];
+        if (ch != L'\\' || i + 1 >= text.size()) {
+            out.push_back(ch);
+            continue;
+        }
+        switch (text[i + 1]) {
+            case L'\\': out.push_back(L'\\'); ++i; break;
+            case L't': out.push_back(L'\t'); ++i; break;
+            case L'n': out.push_back(L'\n'); ++i; break;
+            case L'r': out.push_back(L'\r'); ++i; break;
+            case L's': out.push_back(L' '); ++i; break;
+            case L'x': {
+                const int hi = i + 2 < text.size() ? HexDigit(text[i + 2]) : -1;
+                const int lo = i + 3 < text.size() ? HexDigit(text[i + 3]) : -1;
+                if (hi >= 0 && lo >= 0) {
+                    out.push_back(static_cast<wchar_t>((hi << 4) | lo));
+                    i += 3;
+                } else {
+                    out.push_back(ch);
+                }
+                break;
+            }
+            default: out.push_back(ch); break;
+        }
+    }
+    return out;
+}
+
 // Returns false only when the file cannot be read. Missing keys keep defaults.
 bool LoadConfig(const std::wstring& path, Config& cfg) {
     std::string raw;
@@ -355,8 +429,8 @@ bool LoadConfig(const std::wstring& path, Config& cfg) {
                 if (!key.empty()) {
                     TrimAscii(key);
                     TrimAscii(val);
-                    const std::wstring wk = Utf8ToWide(key);
-                    const std::wstring wv = Utf8ToWide(val);
+                    const std::wstring wk = UnescapeMappingText(Utf8ToWide(key));
+                    const std::wstring wv = UnescapeMappingText(Utf8ToWide(val));
                     if (wk.size() == 1 && cfg.replacements.size() < 256) {
                         bool found = false;
                         for (auto& kv : cfg.replacements) {
@@ -419,9 +493,9 @@ std::string SerializeConfig(const Config& c) {
     if (!c.replacements.empty()) {
         s += "\r\n[Replace]\r\n";
         for (const auto& kv : c.replacements) {
-            s += WideToUtf8(std::wstring(1, kv.first));
+            s += WideToUtf8(EscapeMappingText(std::wstring(1, kv.first), true));
             s += "=";
-            s += WideToUtf8(kv.second);
+            s += WideToUtf8(EscapeMappingText(kv.second, false));
             s += "\r\n";
         }
     } else {
@@ -951,9 +1025,9 @@ std::wstring ReplacementsToText(const triplecopy::Replacements& list) {
     std::wstring text;
     for (size_t i = 0; i < list.size(); ++i) {
         if (i) text += L"\r\n";
-        text.push_back(list[i].first);
+        text += EscapeMappingText(std::wstring(1, list[i].first), true);
         text += L"=";
-        text += list[i].second;
+        text += EscapeMappingText(list[i].second, false);
     }
     return text;
 }
@@ -976,30 +1050,33 @@ bool ParseReplacementsText(const std::wstring& text, triplecopy::Replacements& o
         size_t eol = text.find(L'\n', pos);
         if (eol == std::wstring::npos) eol = text.size();
         std::wstring line = text.substr(pos, eol - pos);
-        while (!line.empty() && (line.back() == L'\r' || line.back() == L' ' || line.back() == L'\t')) {
-            line.pop_back();
-        }
+        while (!line.empty() && line.back() == L'\r') line.pop_back();
+        // Trim spaces only: a literal tab is a valid character to replace.
         size_t a = 0;
-        while (a < line.size() && (line[a] == L' ' || line[a] == L'\t')) ++a;
-        line.erase(0, a);
+        while (a < line.size() && line[a] == L' ') ++a;
+        size_t b = line.size();
+        while (b > a && line[b - 1] == L' ') --b;
+        line = line.substr(a, b - a);
 
         if (!line.empty()) {
-            std::wstring key, val;
+            std::wstring keyText, valText;
             if (line.size() >= 2 && line[0] == L'=' && line[1] == L'=') {
-                key = L"=";
-                val = line.substr(2);
+                keyText = L"=";
+                valText = line.substr(2);
             } else {
                 const size_t eq = line.find(L'=');
                 if (eq == std::wstring::npos) {
                     badLine = line;
                     return false;
                 }
-                key = line.substr(0, eq);
-                val = line.substr(eq + 1);
+                keyText = line.substr(0, eq);
+                valText = line.substr(eq + 1);
             }
-            while (!key.empty() && (key.back() == L' ' || key.back() == L'\t')) key.pop_back();
+            while (!keyText.empty() && keyText.back() == L' ') keyText.pop_back();
+            const std::wstring key = UnescapeMappingText(keyText);
+            const std::wstring val = UnescapeMappingText(valText);
             if (key.size() != 1 || out.size() >= 256) {
-                badLine = line;
+                badLine = EscapeMappingText(line, false);
                 return false;
             }
             bool found = false;
@@ -1027,6 +1104,12 @@ INT_PTR CALLBACK SettingsProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM lParam)
             CheckDlgButton(hDlg, IDC_AUTOSTART,
                            IsAutoStartEnabled() ? BST_CHECKED : BST_UNCHECKED);
             SendDlgItemMessageW(hDlg, IDC_INTERVAL, EM_SETLIMITTEXT, 4, 0);
+            // Escape hints are set here so the resource compiler cannot turn
+            // the backslash sequences into real control characters.
+            SetDlgItemTextW(hDlg, IDC_HINT_ESC1,
+                            L"原字符支持转义：\\t 制表符、\\s 空格、\\n 换行");
+            SetDlgItemTextW(hDlg, IDC_HINT_ESC2,
+                            L"\\r 回车、\\\\ 反斜杠（也可直接粘贴制表符）");
 
             RECT rc{};
             GetWindowRect(hDlg, &rc);
@@ -1063,7 +1146,9 @@ INT_PTR CALLBACK SettingsProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM lParam)
                         const std::wstring msg =
                             L"自定义替换格式有误：\n" + badLine +
                             L"\n\n每行应为「原字符=替换文本」，原字符只能是一个字符；"
-                            L"替换文本留空表示删除该字符。";
+                            L"替换文本留空表示删除该字符。\n"
+                            L"原字符可用 \\t（制表符）、\\s（空格）、\\n（换行）、"
+                            L"\\r（回车）、\\\\（反斜杠）表示。";
                         MessageBoxW(hDlg, msg.c_str(), L"ClipReplace", MB_ICONINFORMATION | MB_OK);
                         SetFocus(GetDlgItem(hDlg, IDC_REPLACE));
                         return TRUE;

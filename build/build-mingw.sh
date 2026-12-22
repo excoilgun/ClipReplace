@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# ClipReplace v1.5.0 交叉编译脚本（Linux + MinGW-w64 GCC 13）
+# ClipReplace v1.5.1 交叉编译脚本（Linux + MinGW-w64 GCC 13）
 # 依赖：apt-get install g++-mingw-w64-x86-64
 set -euo pipefail
 cd "$(dirname "$0")/.."
