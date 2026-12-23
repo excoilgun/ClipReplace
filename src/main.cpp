@@ -22,7 +22,19 @@ constexpr UINT WM_TRAYICON = WM_APP + 1;
 constexpr UINT WM_OPEN_SETTINGS = WM_APP + 2;
 constexpr UINT_PTR TIMER_CLIPBOARD = 1;
 constexpr UINT_PTR TIMER_NOTIFY = 2;
+constexpr UINT_PTR TIMER_DEBOUNCE = 3;
+constexpr UINT_PTR TIMER_REPAIR = 4;
 constexpr UINT TRAY_ID = 1;
+
+// The settle wait after a burst must cover the configured press interval:
+// otherwise a press that still counts as part of the burst by IntervalMs can
+// arrive after the settle timer already fired. Keep a small margin for timer
+// granularity and a floor so short intervals still feel responsive.
+constexpr UINT kMinDebounceMs = 220;
+constexpr UINT kDebounceSlackMs = 40;
+// After a cleanup, extra presses that copy the same text again are undone for
+// this long.
+constexpr ULONGLONG kRepairWindowMs = 1500;
 
 constexpr int kMinInterval = 150;
 constexpr int kMaxInterval = 3000;
@@ -80,9 +92,15 @@ Config g_cfg;
 bool g_cDown = false;
 int g_pressCount = 0;
 ULONGLONG g_lastPressTick = 0;
+DWORD g_burstSeq = 0;
 DWORD g_triggerSeq = 0;
 int g_waitMs = 0;
 bool g_dialogOpen = false;
+
+// Text of the last cleanup, kept for the repair window.
+std::wstring g_lastOriginal;
+std::wstring g_lastCleaned;
+ULONGLONG g_repairUntil = 0;
 
 HWND g_toast = nullptr;
 HDC g_toastDC = nullptr;
@@ -848,19 +866,22 @@ void ShowToast(const std::wstring& subtitle) {
 
 // ---------------------------------------------------------------- clipboard
 
-bool OpenClipboardWithRetry() {
-    for (int i = 0; i < 10; ++i) {
+bool OpenClipboardWithRetry(int tries = 10) {
+    for (int i = 0; i < tries; ++i) {
         if (OpenClipboard(g_hwnd)) return true;
-        Sleep(10);
+        if (i + 1 < tries) Sleep(10);
     }
     return false;
 }
 
-void ProcessClipboard() {
-    if (!OpenClipboardWithRetry()) return;
+enum class ClipRead { Failed, NoText, Text };
+enum class ClipWrite { Ok, Memory, Busy, Write };
 
-    const DWORD seq = GetClipboardSequenceNumber();
-    std::wstring text;
+ClipRead ReadClipboardText(std::wstring& text, DWORD& seq, int tries = 10) {
+    text.clear();
+    seq = 0;
+    if (!OpenClipboardWithRetry(tries)) return ClipRead::Failed;
+    seq = GetClipboardSequenceNumber();
     bool hasText = false;
     if (HANDLE hData = GetClipboardData(CF_UNICODETEXT)) {
         if (const wchar_t* p = static_cast<const wchar_t*>(GlobalLock(hData))) {
@@ -874,58 +895,104 @@ void ProcessClipboard() {
     }
     // Release the clipboard before doing any work so large texts cannot block other apps.
     CloseClipboard();
-    if (!hasText) {
-        ShowToast(L"剪贴板中没有文本");
+    return hasText ? ClipRead::Text : ClipRead::NoText;
+}
+
+// expectedSeq == 0 writes unconditionally; otherwise the clipboard must still be
+// at that sequence number, so a copy that happened meanwhile wins.
+ClipWrite WriteClipboardText(const std::wstring& text, DWORD expectedSeq, int tries = 10) {
+    const size_t bytes = (text.size() + 1) * sizeof(wchar_t);
+    HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+    if (!hMem) return ClipWrite::Memory;
+    void* dst = GlobalLock(hMem);
+    if (!dst) {
+        GlobalFree(hMem);
+        return ClipWrite::Memory;
+    }
+    std::memcpy(dst, text.c_str(), bytes);
+    GlobalUnlock(hMem);
+
+    if (!OpenClipboardWithRetry(tries)) {
+        GlobalFree(hMem);
+        return ClipWrite::Busy;
+    }
+    if ((expectedSeq != 0 && GetClipboardSequenceNumber() != expectedSeq) || !EmptyClipboard()) {
+        CloseClipboard();
+        GlobalFree(hMem);
+        return ClipWrite::Busy;
+    }
+    if (!SetClipboardData(CF_UNICODETEXT, hMem)) {
+        GlobalFree(hMem);
+        CloseClipboard();
+        return ClipWrite::Write;
+    }
+    CloseClipboard();
+    return ClipWrite::Ok;
+}
+
+// ---------------------------------------------------------------- repair window
+// Right after a cleanup, extra Ctrl+C presses copy the original text again and
+// would undo the result. For a short window we watch the clipboard and put the
+// cleaned text back, but only when the new content is exactly the text we just
+// cleaned. Anything else is a fresh copy and is left untouched.
+
+void ArmRepairWindow() {
+    g_repairUntil = GetTickCount64() + kRepairWindowMs;
+    if (g_hwnd) SetTimer(g_hwnd, TIMER_REPAIR, static_cast<UINT>(kRepairWindowMs + 50), nullptr);
+}
+
+void ClearRepairWindow() {
+    g_repairUntil = 0;
+    g_lastOriginal.clear();
+    g_lastCleaned.clear();
+    if (g_hwnd) KillTimer(g_hwnd, TIMER_REPAIR);
+}
+
+void ProcessClipboard(bool quiet = false, int tries = 10) {
+    std::wstring text;
+    DWORD seq = 0;
+    const ClipRead r = ReadClipboardText(text, seq, tries);
+    if (r == ClipRead::Failed) return;
+    if (r == ClipRead::NoText) {
+        if (!quiet) ShowToast(L"剪贴板中没有文本");
         return;
     }
 
+    const bool repairing = g_repairUntil != 0 && GetTickCount64() < g_repairUntil;
+    if (repairing && text == g_lastCleaned) return;  // already cleaned by an earlier press
+
     const std::wstring out = triplecopy::TransformText(text, g_cfg.collapseSpaces,
                                                        g_cfg.trimSpaces, g_cfg.replacements);
+    const bool sameAsLast = repairing && out == g_lastCleaned;
     if (out == text) {
-        ShowToast(L"文本无需整理");
+        if (!quiet) ShowToast(L"文本无需整理");
         return;
     }
 
     // Do not overwrite the clipboard if another application changed it meanwhile.
     if (GetClipboardSequenceNumber() != seq) return;
 
-    const size_t bytes = (out.size() + 1) * sizeof(wchar_t);
-    HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, bytes);
-    if (!hMem) {
-        ShowToast(L"整理失败：内存不足");
+    const ClipWrite wr = WriteClipboardText(out, seq, tries);
+    if (wr != ClipWrite::Ok) {
+        if (!quiet) {
+            ShowToast(wr == ClipWrite::Memory   ? L"整理失败：内存不足"
+                      : wr == ClipWrite::Busy   ? L"整理失败：剪贴板被占用"
+                                                : L"整理失败：无法写入剪贴板");
+        }
         return;
     }
-    void* dst = GlobalLock(hMem);
-    if (!dst) {
-        GlobalFree(hMem);
-        ShowToast(L"整理失败：内存不足");
-        return;
-    }
-    std::memcpy(dst, out.c_str(), bytes);
-    GlobalUnlock(hMem);
-
-    if (!OpenClipboardWithRetry()) {
-        GlobalFree(hMem);
-        ShowToast(L"整理失败：剪贴板被占用");
-        return;
-    }
-    if (GetClipboardSequenceNumber() != seq || !EmptyClipboard()) {
-        CloseClipboard();
-        GlobalFree(hMem);
-        ShowToast(L"整理失败：剪贴板被占用");
-        return;
-    }
-    if (!SetClipboardData(CF_UNICODETEXT, hMem)) {
-        GlobalFree(hMem);
-        CloseClipboard();
-        ShowToast(L"整理失败：无法写入剪贴板");
-        return;
-    }
-    CloseClipboard();
-    ShowToast(L"已整理剪贴板文本");
+    g_lastOriginal = text;
+    g_lastCleaned = out;
+    ArmRepairWindow();
+    if (!quiet && !sameAsLast) ShowToast(L"已整理剪贴板文本");
 }
 
 // ---------------------------------------------------------------- trigger
+
+UINT DebounceMs() {
+    const UINT fromInterval = static_cast<UINT>(g_cfg.intervalMs) + kDebounceSlackMs;
+    return fromInterval > kMinDebounceMs ? fromInterval : kMinDebounceMs;
+}
 
 void OnCtrlCPressed() {
     if (!g_cfg.enabled || g_dialogOpen) return;
@@ -934,16 +1001,24 @@ void OnCtrlCPressed() {
     if (g_pressCount > 0 && now - g_lastPressTick <= static_cast<ULONGLONG>(g_cfg.intervalMs)) {
         ++g_pressCount;
     } else {
+        // A new burst: drop any settle timer left over from the previous one so
+        // it cannot clean the clipboard on behalf of this single press.
+        if (g_hwnd) KillTimer(g_hwnd, TIMER_DEBOUNCE);
         g_pressCount = 1;
+        g_burstSeq = GetClipboardSequenceNumber();
     }
     g_lastPressTick = now;
 
     if (g_pressCount >= 3) {
-        g_pressCount = 0;
-        g_triggerSeq = GetClipboardSequenceNumber();
-        g_waitMs = 0;
-        SetTimer(g_hwnd, TIMER_CLIPBOARD, 80, nullptr);
+        // Restart the settle timer on every press: extra presses join the burst
+        // instead of copying the original text over the cleaned result.
+        SetTimer(g_hwnd, TIMER_DEBOUNCE, DebounceMs(), nullptr);
     }
+}
+
+void CancelBurst() {
+    g_pressCount = 0;
+    if (g_hwnd) KillTimer(g_hwnd, TIMER_DEBOUNCE);
 }
 
 bool IsModifierKey(DWORD vk) {
@@ -971,11 +1046,18 @@ LRESULT CALLBACK KeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
                     if (ctrlDown && !altDown) {
                         OnCtrlCPressed();
                     } else {
-                        g_pressCount = 0;
+                        CancelBurst();
                     }
                 }
             } else if (!IsModifierKey(k->vkCode)) {
-                g_pressCount = 0;  // any other key breaks the consecutive sequence
+                if (g_pressCount >= 3) {
+                    // Another key (typically Ctrl+V) ends the burst: clean now so
+                    // the paste picks up the cleaned text.
+                    CancelBurst();
+                    ProcessClipboard(true, 3);
+                } else {
+                    CancelBurst();  // any other key breaks the consecutive sequence
+                }
             }
         } else if (wParam == WM_KEYUP || wParam == WM_SYSKEYUP) {
             if (k->vkCode == kVkC) g_cDown = false;
@@ -989,7 +1071,8 @@ LRESULT CALLBACK KeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
 void ApplyConfig(const Config& nc, bool persist, HWND owner) {
     const bool changed = (nc != g_cfg);
     g_cfg = nc;
-    g_pressCount = 0;
+    CancelBurst();
+    ClearRepairWindow();
 
     if (persist && changed) {
         std::wstring err;
@@ -1017,7 +1100,8 @@ void ReloadConfigFromDisk() {
         g_lastSaved.clear();
     }
     g_cfg = nc;
-    g_pressCount = 0;
+    CancelBurst();
+    ClearRepairWindow();
     UpdateTrayTip();
 }
 
@@ -1199,7 +1283,7 @@ INT_PTR CALLBACK SettingsProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM lParam)
 
 void ShowSettings() {
     if (g_dialogOpen) return;
-    g_pressCount = 0;
+    CancelBurst();
     DialogBoxParamW(g_inst, MAKEINTRESOURCEW(IDD_SETTINGS), g_hwnd, SettingsProc,
                     reinterpret_cast<LPARAM>(&g_cfg));
     g_dialogOpen = false;
@@ -1284,7 +1368,21 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
 
         case WM_TIMER:
-            if (wParam == TIMER_CLIPBOARD) {
+            if (wParam == TIMER_DEBOUNCE) {
+                KillTimer(hwnd, TIMER_DEBOUNCE);
+                g_pressCount = 0;
+                if (GetClipboardSequenceNumber() == g_burstSeq) {
+                    // The copy has not landed yet; keep waiting for it.
+                    g_triggerSeq = g_burstSeq;
+                    g_waitMs = 0;
+                    SetTimer(hwnd, TIMER_CLIPBOARD, 60, nullptr);
+                } else {
+                    ProcessClipboard();
+                }
+            } else if (wParam == TIMER_REPAIR) {
+                KillTimer(hwnd, TIMER_REPAIR);
+                if (GetTickCount64() >= g_repairUntil) ClearRepairWindow();
+            } else if (wParam == TIMER_CLIPBOARD) {
                 const DWORD seq = GetClipboardSequenceNumber();
                 if (seq == g_triggerSeq) {
                     if (g_waitMs < 600) {
@@ -1301,12 +1399,42 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             return 0;
 
+        case WM_CLIPBOARDUPDATE: {
+            if (g_repairUntil == 0 || !g_cfg.enabled || g_dialogOpen) return 0;
+            if (GetTickCount64() >= g_repairUntil) {
+                ClearRepairWindow();
+                return 0;
+            }
+            std::wstring text;
+            DWORD seq = 0;
+            const ClipRead r = ReadClipboardText(text, seq);
+            if (r == ClipRead::Failed) return 0;
+            if (r == ClipRead::NoText) {  // images, files: a fresh copy
+                ClearRepairWindow();
+                return 0;
+            }
+            if (text == g_lastCleaned) return 0;      // our own write
+            if (text != g_lastOriginal) {             // different text: a fresh copy
+                ClearRepairWindow();
+                return 0;
+            }
+            if (WriteClipboardText(g_lastCleaned, 0) == ClipWrite::Ok) {
+                ArmRepairWindow();
+            } else {
+                ClearRepairWindow();
+            }
+            return 0;
+        }
+
         case WM_CLOSE:
             DestroyWindow(hwnd);
             return 0;
 
         case WM_DESTROY:
             KillTimer(hwnd, TIMER_CLIPBOARD);
+            KillTimer(hwnd, TIMER_DEBOUNCE);
+            ClearRepairWindow();
+            RemoveClipboardFormatListener(hwnd);
             if (g_toast) {
                 DestroyWindow(g_toast);
                 g_toast = nullptr;
@@ -1366,6 +1494,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     }
 
     g_msgTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
+    AddClipboardFormatListener(g_hwnd);
     AddTrayIcon();
 
     g_hook = SetWindowsHookExW(WH_KEYBOARD_LL, KeyboardProc, hInst, 0);

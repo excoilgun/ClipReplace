@@ -60,6 +60,12 @@ int main() {
     check("empty", L"", L"");
     check("spaces-only", L"     ", L" ", true, false);
     check("spaces-only-trim", L"     ", L"", true, true);
+    check("newlines-trim", L"  a  \n  b  ", L"a\nb", true, true);
+    check("newlines-trim-crlf", L"1811F026PE45148C2  \r\n  1811F026PE45128C2 ",
+          L"1811F026PE45148C2\r\n1811F026PE45128C2", true, true);
+    check("newlines-trim-blank-lines", L"a  \n\n  b  \n", L"a\n\nb\n", true, true);
+    check("newlines-trim-no-collapse", L"  a   b  \n c ", L"a   b\nc", false, true);
+    check("newlines-trim-cr", L" a \r b ", L"a\rb", true, true);
     check("emoji", L"\U0001F600  hi", L"\U0001F600 hi");
     check("bom", L"\uFEFFOlá", L"Ola");
     check("mixed", L"  Ｈｅｌｌｏ，　　você   está   bem？！  ", L"Hello, voce esta bem?!", true, true);

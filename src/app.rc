@@ -22,7 +22,7 @@ BEGIN
     GROUPBOX        "文本整理", IDC_STATIC, 12, 104, 226, 40
     CONTROL         "合并连续空格（只保留一个）", IDC_COLLAPSE, "Button",
                     BS_AUTOCHECKBOX | WS_TABSTOP, 20, 118, 200, 12
-    CONTROL         "去除首尾空格", IDC_TRIM, "Button",
+    CONTROL         "去除每行首尾空格", IDC_TRIM, "Button",
                     BS_AUTOCHECKBOX | WS_TABSTOP, 20, 132, 200, 12
     GROUPBOX        "自定义替换", IDC_STATIC, 12, 150, 226, 116
     LTEXT           "每行一条：原字符=替换文本，留空表示删除该字符", IDC_STATIC, 20, 163, 212, 10
@@ -38,8 +38,8 @@ BEGIN
 END
 
 1 VERSIONINFO
-FILEVERSION     1,5,1,0
-PRODUCTVERSION  1,5,1,0
+FILEVERSION     1,6,0,0
+PRODUCTVERSION  1,6,0,0
 FILEFLAGSMASK   0x3fL
 FILEFLAGS       0x0L
 FILEOS          0x40004L
@@ -52,12 +52,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName",      "excoilgun"
             VALUE "FileDescription",  "ClipReplace - triple Ctrl+C clipboard text cleaner"
-            VALUE "FileVersion",      "1.5.1"
+            VALUE "FileVersion",      "1.6.0"
             VALUE "InternalName",     "ClipReplace"
             VALUE "LegalCopyright",   "Copyright (C) 2026 excoilgun"
             VALUE "OriginalFilename", "ClipReplace.exe"
             VALUE "ProductName",      "ClipReplace"
-            VALUE "ProductVersion",   "1.5.1"
+            VALUE "ProductVersion",   "1.6.0"
         END
     END
     BLOCK "VarFileInfo"

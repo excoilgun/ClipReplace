@@ -196,11 +196,31 @@ std::wstring TransformText(const std::wstring& input, bool collapseSpaces, bool 
     }
 
     if (trimSpaces) {
-        size_t begin = 0;
-        size_t end = out.size();
-        while (begin < end && out[begin] == L' ') ++begin;
-        while (end > begin && out[end - 1] == L' ') --end;
-        if (begin > 0 || end < out.size()) out = out.substr(begin, end - begin);
+        // Trim leading/trailing spaces on every line, keeping line breaks
+        // (\r\n, \n or \r) intact.
+        std::wstring trimmed;
+        trimmed.reserve(out.size());
+        const size_t n = out.size();
+        size_t i = 0;
+        while (i <= n) {
+            size_t lineEnd = i;
+            while (lineEnd < n && out[lineEnd] != L'\n' && out[lineEnd] != L'\r') ++lineEnd;
+            size_t begin = i;
+            while (begin < lineEnd && out[begin] == L' ') ++begin;
+            size_t end = lineEnd;
+            while (end > begin && out[end - 1] == L' ') --end;
+            trimmed.append(out, begin, end - begin);
+            if (lineEnd >= n) break;
+            trimmed.push_back(out[lineEnd]);
+            if (out[lineEnd] == L'\r' && lineEnd + 1 < n && out[lineEnd + 1] == L'\n') {
+                trimmed.push_back(L'\n');
+                i = lineEnd + 2;
+            } else {
+                i = lineEnd + 1;
+            }
+            if (i >= n) break;
+        }
+        out.swap(trimmed);
     }
 
     return out;

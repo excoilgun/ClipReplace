@@ -9,14 +9,15 @@
 ### 功能
 
 - 托盘常驻，无主窗口；右键托盘图标打开菜单，双击图标打开设置。
-- 连续按 3 次 `Ctrl+C`（相邻两次间隔不超过设定值，默认 230 ms）触发整理；第 3 次复制照常完成，随后处理剪贴板。
+- 连续按 3 次 `Ctrl+C`（相邻两次间隔不超过设定值，默认 230 ms）触发整理；第 3 次复制照常完成，连击停下来后才处理剪贴板。等待时间取「连按间隔 + 40 ms」，且不少于 220 ms（默认间隔对应约 270 ms），保证按设定仍算连按的后续按键不会晚于等待结束。
+- 连击时多按一两下也不会把结果冲掉：停顿前多按的 `Ctrl+C` 会并入同一次连击，只整理最后复制的内容；整理完成后 1.5 秒内若又复制回**同一段原文**，会自动把整理结果写回剪贴板（这段时间内复制的是**别的内容**，则视为新复制，完全不处理、也不改写）。连击后立刻按其他键（例如马上 `Ctrl+V`）会提前结束等待并立即整理，避免粘贴到原文。
 - 整理规则：
   1. 葡萄牙语、西班牙语及其他拉丁变音字母转成对应的英文字母：`á→a`、`é→e`、`í→i`、`ó→o`、`ú→u`、`ã→a`、`õ→o`、`ç→c`、`ñ→n`、`ü→u`、`ß→ss`、`æ→ae`、`œ→oe` 等，大小写对应保留；`¡→!`、`¿→?`、`º→o`、`ª→a`；组合变音符号（如 `a` + U+0301）会去掉变音符。
   2. 全角字符和标点转成半角：`Ａ→A`、`１→1`、`！→!`、`？→?`、`，→,`、`。→.`、`；→;`、`：→:`、`（）→()`、`【】→[]`、`《》→<>`、`「」→""`、`『』→''`、全角空格→空格、弯引号→直引号、破折号→`-`、省略号→`...` 等。
-  3. 连续空格只保留一个（可关闭）；首尾空格可一并去除（可开启，默认关闭）。
+  3. 连续空格只保留一个（可关闭）；每行首尾空格可一并去除（可开启，默认关闭），换行符本身保留（兼容 `\r\n`、`\n`、`\r`）。
   4. 支持自定义字符替换映射：在设置窗口或配置文件里添加「原字符=替换文本」，自定义替换优先于上述内置规则，替换文本留空表示删除该字符。
 - 如果整理结果和原文本完全一样，不会回写剪贴板；剪贴板里没有文字（例如只复制了图片）时不处理。
-- 按下其他非修饰键会打断连按计数；`Ctrl+Alt+C`（含 AltGr）不计入触发。
+- 按下其他非修饰键会打断连按计数（若连击已达 3 次则改为立刻整理）；`Ctrl+Alt+C`（含 AltGr）不计入触发。
 - 单实例运行：再次启动 exe 会直接打开已运行实例的设置窗口。
 - 支持开机自动启动：开启后登录 Windows 时自动运行到托盘，写入当前用户启动项，无需管理员权限。
 - 触发后在屏幕右下角显示小型通知（默认开启，约 2 秒后自动隐藏），自绘圆角卡片、鼠标穿透、不抢焦点。
@@ -28,7 +29,7 @@
 3. 右键托盘图标：
    - **启用文本整理**：勾选切换启用/暂停，切换后立即保存到配置。
    - **开机自动启动**：勾选切换是否随 Windows 登录自动启动，无需管理员权限。
-   - **设置...**：开关功能、设置连按间隔（150–3000 毫秒）、合并连续空格、去除首尾空格、编辑自定义替换映射、开关右下角通知，可恢复默认。
+   - **设置...**：开关功能、设置连按间隔（150–3000 毫秒）、合并连续空格、去除每行首尾空格、编辑自定义替换映射、开关右下角通知，可恢复默认。
    - **重新加载配置**：从磁盘重新读取 `ClipReplace.ini`，不写盘。
    - **打开程序目录**：在资源管理器中打开 exe 所在文件夹。
    - **退出**：移除托盘图标并退出。
@@ -75,7 +76,7 @@ Notify=1
 | `Enabled` | `1` | 是否启用三连 `Ctrl+C` 整理；`1/0`、`true/false`、`yes/no`、`on/off` 均可 |
 | `IntervalMs` | `230` | 相邻两次 `Ctrl+C` 的最大间隔（毫秒），有效范围 150–3000，越界或非法值按默认处理 |
 | `CollapseSpaces` | `1` | 是否把连续空格合并为一个 |
-| `TrimSpaces` | `0` | 是否去除整理后文本的首尾空格 |
+| `TrimSpaces` | `0` | 是否去除整理后文本每一行的首尾空格（保留换行） |
 | `Notify` | `1` | 是否在触发后显示右下角通知；`1/0`、`true/false`、`yes/no`、`on/off` 均可 |
 
 `[Replace]` 段（可选）用于自定义字符替换，每行一条 `原字符=替换文本`：
@@ -166,14 +167,15 @@ A lightweight Windows tray utility: press `Ctrl+C` three times quickly to automa
 ### Features
 
 - Lives in the system tray with no main window. Right-click the tray icon to open the menu; double-click it to open settings.
-- Press `Ctrl+C` three times in a row (the gap between presses must not exceed the configured value, 230 ms by default) to trigger cleanup. The third copy completes normally, and the clipboard is processed right after.
+- Press `Ctrl+C` three times in a row (the gap between presses must not exceed the configured value, 230 ms by default) to trigger cleanup. The third copy completes normally, and the clipboard is cleaned after the burst ends. The settle wait is the configured interval plus 40 ms, with a 220 ms floor (about 270 ms with the default interval), so a follow-up press that still counts as part of the burst cannot arrive after the wait has already ended.
+- One or two extra presses no longer undo the result: presses before the burst settles join the same burst and only the last copy is cleaned. For 1.5 seconds after a cleanup, if the clipboard receives **the same original text** again, the cleaned text is written back automatically; if **different content** is copied in that window it is treated as a fresh copy and left completely untouched. Pressing another key right after the burst (for example `Ctrl+V`) ends the wait early and cleans immediately, so the paste does not pick up the original text.
 - Cleanup rules:
   1. Latin accented letters from Portuguese, Spanish and other languages are converted to their plain English counterparts: `á→a`, `é→e`, `í→i`, `ó→o`, `ú→u`, `ã→a`, `õ→o`, `ç→c`, `ñ→n`, `ü→u`, `ß→ss`, `æ→ae`, `œ→oe`, etc., preserving case; `¡→!`, `¿→?`, `º→o`, `ª→a`; combining diacritical marks (such as `a` + U+0301) are removed.
   2. Full-width characters and punctuation are converted to half-width: `Ａ→A`, `１→1`, `！→!`, `？→?`, `，→,`, `。→.`, `；→;`, `：→:`, `（）→()`, `【】→[]`, `《》→<>`, `「」→""`, `『』→''`, full-width space → space, curly quotes → straight quotes, em dash → `-`, ellipsis → `...`, etc.
-  3. Consecutive spaces are collapsed into one (can be disabled); leading and trailing spaces can be trimmed (opt-in, off by default).
+  3. Consecutive spaces are collapsed into one (can be disabled); leading and trailing spaces on each line can be trimmed (opt-in, off by default), while line breaks themselves are preserved (`\r\n`, `\n` and `\r`).
   4. Custom character replacement mappings are supported: add `source=replacement` lines in the settings window or the config file. Custom replacements take precedence over the built-in rules; an empty replacement deletes the character.
 - If the cleaned text is identical to the original, the clipboard is not rewritten. Non-text clipboard content (for example, an image only) is ignored.
-- Pressing any other non-modifier key breaks the consecutive-press count; `Ctrl+Alt+C` (including AltGr) does not count as a trigger.
+- Pressing any other non-modifier key breaks the consecutive-press count (if the burst already reached three presses, cleanup runs immediately instead); `Ctrl+Alt+C` (including AltGr) does not count as a trigger.
 - Single instance: launching the exe again opens the settings window of the running instance.
 - Auto-start on login: when enabled, starts to the tray after you sign in to Windows, using the current user's startup entry and requiring no administrator rights.
 - Shows a small notification in the bottom-right corner after a trigger (on by default, auto-hides after about 2 seconds), drawn in-app with rounded corners, mouse click-through and no focus stealing.
@@ -185,7 +187,7 @@ A lightweight Windows tray utility: press `Ctrl+C` three times quickly to automa
 3. Right-click the tray icon:
    - **Enable text cleanup**: toggle cleanup on or off; the change is saved immediately.
    - **Start with Windows**: toggle auto-start on login; no administrator rights required.
-   - **Settings...**: enable or disable the tool, set the press interval (150–3000 ms), collapse consecutive spaces, trim leading/trailing spaces, edit custom replacement mappings, toggle the bottom-right notification, and restore defaults.
+   - **Settings...**: enable or disable the tool, set the press interval (150–3000 ms), collapse consecutive spaces, trim leading/trailing spaces on each line, edit custom replacement mappings, toggle the bottom-right notification, and restore defaults.
    - **Reload config**: re-read `ClipReplace.ini` from disk without writing.
    - **Open program folder**: open the folder containing the exe in Explorer.
    - **Exit**: remove the tray icon and exit.
@@ -232,7 +234,7 @@ Notify=1
 | `Enabled` | `1` | Whether triple `Ctrl+C` cleanup is enabled; accepts `1/0`, `true/false`, `yes/no`, `on/off` |
 | `IntervalMs` | `230` | Maximum gap between consecutive `Ctrl+C` presses in milliseconds; valid range 150–3000, out-of-range or invalid values fall back to the default |
 | `CollapseSpaces` | `1` | Whether to collapse consecutive spaces into one |
-| `TrimSpaces` | `0` | Whether to trim leading and trailing spaces from the cleaned text |
+| `TrimSpaces` | `0` | Whether to trim leading and trailing spaces on each line of the cleaned text (line breaks are kept) |
 | `Notify` | `1` | Whether to show the bottom-right notification after a trigger; accepts `1/0`, `true/false`, `yes/no`, `on/off` |
 
 The optional `[Replace]` section defines custom character replacements, one `source=replacement` per line:
