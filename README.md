@@ -11,7 +11,7 @@
 - 托盘常驻，无主窗口；右键托盘图标打开菜单，双击图标打开设置。
 - 连续按 3 次 `Ctrl+C`（相邻两次间隔不超过设定值，默认 230 ms）触发整理；第 3 次复制照常完成，连击停下来后才处理剪贴板。等待时间取「连按间隔 + 40 ms」，且不少于 220 ms（默认间隔对应约 270 ms），保证按设定仍算连按的后续按键不会晚于等待结束。
 - 连击时多按一两下也不会把结果冲掉：停顿前多按的 `Ctrl+C` 会并入同一次连击，只整理最后复制的内容；整理完成后 1.5 秒内若又复制回**同一段原文**，会自动把整理结果写回剪贴板（这段时间内复制的是**别的内容**，则视为新复制，完全不处理、也不改写）。连击后立刻按其他键（例如马上 `Ctrl+V`）会提前结束等待并立即整理，避免粘贴到原文。
-- **可选单次触发**：在设置窗口勾选「单次 Ctrl+C 即触发」后，每次 `Ctrl+C` 复制后自动按「单次触发整理内容」里勾选的项目整理；快速连按会合并到最后一次。不勾选时仍为三连按触发（默认）。**三连按不受单次触发选项影响，始终执行完整整理**（变音字母转英文、全角转半角、合并连续空格、去除每行首尾空格、应用自定义替换映射）。单次整理时剪贴板没有文本或无需整理不弹通知，只在真正整理时提示；三连按仍按原样提示。
+- **可选单次触发**：在设置窗口勾选「单次 Ctrl+C 即触发」后，每次 `Ctrl+C` 复制后自动按「单次触发整理内容」里勾选的项目整理；快速连按会合并到最后一次。不勾选时仍为三连按触发（默认）。**三连按不受单次触发选项影响，始终执行完整整理**（变音字母转英文、全角转半角、合并连续空格、去除每行首尾空格、应用自定义替换映射）。单次触发整理**完全静默**，不会弹出任何通知（包括没有文本、无需整理或整理失败）；三连按的通知行为保持不变。
 - 整理规则（「文本整理」里的每一项只作用于单次触发；三连按始终全部执行）：
   1. 葡萄牙语、西班牙语及其他拉丁变音字母转成对应的英文字母：`á→a`、`é→e`、`í→i`、`ó→o`、`ú→u`、`ã→a`、`õ→o`、`ç→c`、`ñ→n`、`ü→u`、`ß→ss`、`æ→ae`、`œ→oe` 等，大小写对应保留；`¡→!`、`¿→?`、`º→o`、`ª→a`；组合变音符号（如 `a` + U+0301）会去掉变音符。
   2. 全角字符和标点转成半角：`Ａ→A`、`１→1`、`！→!`、`？→?`、`，→,`、`。→.`、`；→;`、`：→:`、`（）→()`、`【】→[]`、`《》→<>`、`「」→""`、`『』→''`、全角空格→空格、弯引号→直引号、破折号→`-`、省略号→`...` 等。
@@ -32,7 +32,7 @@
    - **开机自动启动**：勾选切换是否随 Windows 登录自动启动，无需管理员权限。
    - **设置...**：开关功能、单次/三连触发、设置连按间隔（150–3000 毫秒）、勾选单次触发要执行的整理项目（变音字母转英文、全角转半角、合并连续空格、去除每行首尾空格、应用自定义替换映射；三连按始终执行全部项目）、编辑自定义替换映射、开关右下角通知，可恢复默认。
    - **重新加载配置**：从磁盘重新读取 `ClipReplace.ini`，不写盘。
-   - **打开程序目录**：在资源管理器中打开 exe 所在文件夹。
+   - **打开程序所在目录**：在资源管理器中打开 exe 所在文件夹，并选中 `ClipReplace.exe`。
    - **退出**：移除托盘图标并退出。
 
 ### 开机自动启动
@@ -50,7 +50,7 @@
 
 - 通知由程序自行绘制（分层窗口 + GDI+），不调用系统 Toast 通知，不依赖 Windows 通知中心或额外运行库；隐藏时没有可见窗口，也没有持续绘制开销。
 - 文字按语言选择系统自带字体：拉丁文字用 `Segoe UI`（Windows 界面字体），中文用 `Microsoft YaHei`（笔画比 UI 版略厚，深色卡片上更清晰），缺失时自动回退到 `Microsoft YaHei UI` / `SimSun`；拉丁字体缺失时回退到 `Tahoma` / `Arial`；字号随系统 DPI 缩放，排版按实测行高垂直居中。
-- 通知内容为 `已整理剪贴板文本`、`文本无需整理`、`剪贴板中没有文本`，或整理失败的原因。单次触发整理时，没有文本或无需整理不提示，避免每次复制都弹通知。
+- 通知内容为 `已整理剪贴板文本`、`文本无需整理`、`剪贴板中没有文本`，或整理失败的原因。单次触发整理完全静默，不弹任何通知；三连按的通知行为不变。
 - 可在设置窗口取消勾选「触发后在右下角显示通知」关闭；默认开启，对应配置项为 `Notify`。
 
 ### 配置文件
@@ -178,7 +178,7 @@ A lightweight Windows tray utility: press `Ctrl+C` three times quickly (or once,
 - Lives in the system tray with no main window. Right-click the tray icon to open the menu; double-click it to open settings.
 - Press `Ctrl+C` three times in a row (the gap between presses must not exceed the configured value, 230 ms by default) to trigger cleanup. The third copy completes normally, and the clipboard is cleaned after the burst ends. The settle wait is the configured interval plus 40 ms, with a 220 ms floor (about 270 ms with the default interval), so a follow-up press that still counts as part of the burst cannot arrive after the wait has already ended.
 - One or two extra presses no longer undo the result: presses before the burst settles join the same burst and only the last copy is cleaned. For 1.5 seconds after a cleanup, if the clipboard receives **the same original text** again, the cleaned text is written back automatically; if **different content** is copied in that window it is treated as a fresh copy and left completely untouched. Pressing another key right after the burst (for example `Ctrl+V`) ends the wait early and cleans immediately, so the paste does not pick up the original text.
-- **Optional single-press trigger**: enable **Trigger on a single Ctrl+C** in the settings window and every `Ctrl+C` copy is cleaned using the steps selected under **Single-press cleanup steps**; rapid repeated presses are merged into one cleanup after the last copy. With it off (default), the triple-press trigger is used. **Triple-press is not affected by the single-press selection and always runs the full cleanup** (accents to ASCII, full-width to half-width, collapse consecutive spaces, trim leading/trailing spaces per line, apply custom replacements). Single-press cleanup shows no toast when there is no text or nothing to change; triple-press keeps its usual messages.
+- **Optional single-press trigger**: enable **Trigger on a single Ctrl+C** in the settings window and every `Ctrl+C` copy is cleaned using the steps selected under **Single-press cleanup steps**; rapid repeated presses are merged into one cleanup after the last copy. With it off (default), the triple-press trigger is used. **Triple-press is not affected by the single-press selection and always runs the full cleanup** (accents to ASCII, full-width to half-width, collapse consecutive spaces, trim leading/trailing spaces per line, apply custom replacements). Single-press cleanup is completely silent (no toast for success, no text, nothing to change or failure); triple-press keeps its usual notifications.
 - Cleanup rules (the checkboxes in the settings window only apply to single-press triggering; triple-press always runs all of them):
   1. Latin accented letters from Portuguese, Spanish and other languages are converted to their plain English counterparts: `á→a`, `é→e`, `í→i`, `ó→o`, `ú→u`, `ã→a`, `õ→o`, `ç→c`, `ñ→n`, `ü→u`, `ß→ss`, `æ→ae`, `œ→oe`, etc., preserving case; `¡→!`, `¿→?`, `º→o`, `ª→a`; combining diacritical marks (such as `a` + U+0301) are removed.
   2. Full-width characters and punctuation are converted to half-width: `Ａ→A`, `１→1`, `！→!`, `？→?`, `，→,`, `。→.`, `；→;`, `：→:`, `（）→()`, `【】→[]`, `《》→<>`, `「」→""`, `『』→''`, full-width space → space, curly quotes → straight quotes, em dash → `-`, ellipsis → `...`, etc.
@@ -199,7 +199,7 @@ A lightweight Windows tray utility: press `Ctrl+C` three times quickly (or once,
    - **Start with Windows**: toggle auto-start on login; no administrator rights required.
    - **Settings...**: enable or disable the tool, choose single-press or triple-press triggering, set the press interval (150–3000 ms), pick the steps used by single-press triggering (accents to ASCII, full-width to half-width, collapse consecutive spaces, trim leading/trailing spaces per line, apply custom replacements; triple-press always runs all of them), edit custom replacement mappings, toggle the bottom-right notification, and restore defaults.
    - **Reload config**: re-read `ClipReplace.ini` from disk without writing.
-   - **Open program folder**: open the folder containing the exe in Explorer.
+   - **Open program folder**: open the folder containing the exe in Explorer with `ClipReplace.exe` selected.
    - **Exit**: remove the tray icon and exit.
 
 ### Auto-start on login
@@ -217,7 +217,7 @@ After a cleanup is triggered, a small notification card appears in the bottom-ri
 
 - The card is drawn by the app itself (layered window + GDI+). It does not use system toast notifications and does not depend on the Windows notification center or extra runtimes. When hidden there is no visible window and no ongoing drawing cost.
 - Text uses built-in Windows fonts chosen per script: `Segoe UI` for Latin text and `Microsoft YaHei` for Chinese (slightly heavier strokes that read better on the dark card), falling back to `Microsoft YaHei UI` / `SimSun`, and `Tahoma` / `Arial` for Latin when missing. Sizes scale with system DPI and the two lines are centred using measured heights.
-- Messages are `已整理剪贴板文本` (clipboard text cleaned), `文本无需整理` (nothing to change), `剪贴板中没有文本` (no text in clipboard), or the reason cleanup failed. Single-press cleanup stays silent when there is no text or nothing to change, to avoid a toast on every copy.
+- Messages are `已整理剪贴板文本` (clipboard text cleaned), `文本无需整理` (nothing to change), `剪贴板中没有文本` (no text in clipboard), or the reason cleanup failed. Single-press cleanup is completely silent and shows no toast; triple-press notifications are unchanged.
 - Turn it off by unchecking **Show a notification in the bottom-right corner after triggering** in the settings window. It is on by default and stored as `Notify`.
 
 ### Configuration file

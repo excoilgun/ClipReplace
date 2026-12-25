@@ -1022,7 +1022,8 @@ void ProcessClipboard(bool quiet = false, int tries = 10, bool full = false) {
 
     const ClipWrite wr = WriteClipboardText(out, seq, tries);
     if (wr != ClipWrite::Ok) {
-        if (!quiet) {
+        // Single-press cleanup is silent; only triple-press reports failures.
+        if (!quiet && full) {
             ShowToast(wr == ClipWrite::Memory   ? L"整理失败：内存不足"
                       : wr == ClipWrite::Busy   ? L"整理失败：剪贴板被占用"
                                                 : L"整理失败：无法写入剪贴板");
@@ -1032,7 +1033,8 @@ void ProcessClipboard(bool quiet = false, int tries = 10, bool full = false) {
     g_lastOriginal = text;
     g_lastCleaned = out;
     ArmRepairWindow();
-    if (!quiet && !sameAsLast) ShowToast(L"已整理剪贴板文本");
+    // Single-press cleanup never shows a toast; triple-press keeps its messages.
+    if (!quiet && full && !sameAsLast) ShowToast(L"已整理剪贴板文本");
 }
 
 // ---------------------------------------------------------------- trigger
@@ -1372,9 +1374,18 @@ void HandleMenuCommand(int cmd) {
         case IDM_RELOAD:
             ReloadConfigFromDisk();
             break;
-        case IDM_OPEN_DIR:
-            ShellExecuteW(g_hwnd, L"open", g_exeDir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        case IDM_OPEN_DIR: {
+            // Open the program folder in Explorer with the exe selected; fall
+            // back to simply opening the folder if that fails.
+            const std::wstring params = L"/select,\"" + GetExePath() + L"\"";
+            const HINSTANCE r = ShellExecuteW(g_hwnd, L"open", L"explorer.exe", params.c_str(),
+                                              nullptr, SW_SHOWNORMAL);
+            if (reinterpret_cast<INT_PTR>(r) <= 32) {
+                ShellExecuteW(g_hwnd, L"open", g_exeDir.c_str(), nullptr, nullptr,
+                              SW_SHOWNORMAL);
+            }
             break;
+        }
         case IDM_EXIT:
             DestroyWindow(g_hwnd);
             break;
@@ -1393,7 +1404,7 @@ void ShowTrayMenu() {
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, IDM_SETTINGS, L"设置...");
     AppendMenuW(menu, MF_STRING, IDM_RELOAD, L"重新加载配置");
-    AppendMenuW(menu, MF_STRING, IDM_OPEN_DIR, L"打开程序目录");
+    AppendMenuW(menu, MF_STRING, IDM_OPEN_DIR, L"打开程序所在目录");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, IDM_EXIT, L"退出");
 
