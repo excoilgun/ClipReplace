@@ -25,7 +25,10 @@ static std::string toUtf8(const std::wstring& w) {
 
 static void check(const char* name, const std::wstring& in, const std::wstring& expect,
                   bool collapse = true, bool trim = false) {
-    std::wstring got = TransformText(in, collapse, trim);
+    triplecopy::TransformOptions opts;
+    opts.collapseSpaces = collapse;
+    opts.trimSpaces = trim;
+    std::wstring got = TransformText(in, opts);
     if (got != expect) {
         ++failures;
         std::printf("FAIL %s\n  in     : %s\n  got    : %s\n  expect : %s\n", name,
@@ -78,7 +81,9 @@ int main() {
     // custom replacements
     {
         triplecopy::Replacements r{{L'€', L"EUR"}, {L'→', L"->"}, {L'×', L""}, {L'á', L"AA"}};
-        const std::wstring got = TransformText(L"€5 → ok × 2  á  b", true, false, r);
+        triplecopy::TransformOptions opts;
+        opts.collapseSpaces = true;
+        const std::wstring got = TransformText(L"€5 → ok × 2  á  b", opts, r);
         const std::wstring expect = L"EUR5 -> ok 2 AA b";
         if (got != expect) {
             ++failures;
@@ -89,7 +94,9 @@ int main() {
     }
     {
         triplecopy::Replacements r{{L'X', L"a   b"}};
-        const std::wstring got = TransformText(L"X", true, false, r);
+        triplecopy::TransformOptions opts;
+        opts.collapseSpaces = true;
+        const std::wstring got = TransformText(L"X", opts, r);
         const std::wstring expect = L"a b";
         if (got != expect) {
             ++failures;
@@ -97,6 +104,61 @@ int main() {
         } else {
             std::printf("ok   custom-collapse\n");
         }
+    }
+
+    // selective cleanup steps
+    {
+        auto run = [&](const char* name, const std::wstring& in, const std::wstring& expect,
+                       triplecopy::TransformOptions opts,
+                       const triplecopy::Replacements& r = {}) {
+            const std::wstring got = TransformText(in, opts, r);
+            if (got != expect) {
+                ++failures;
+                std::printf("FAIL %s\n  got    : %s\n  expect : %s\n", name,
+                            toUtf8(got).c_str(), toUtf8(expect).c_str());
+            } else {
+                std::printf("ok   %s\n", name);
+            }
+        };
+
+        triplecopy::TransformOptions trimOnly;
+        trimOnly.accents = false;
+        trimOnly.fullwidth = false;
+        trimOnly.collapseSpaces = false;
+        trimOnly.trimSpaces = true;
+        trimOnly.custom = false;
+        run("only-trim", L"  Olá  \n  ＡＢ  ", L"Olá\nＡＢ", trimOnly);
+
+        triplecopy::TransformOptions accentsOnly;
+        accentsOnly.fullwidth = false;
+        accentsOnly.collapseSpaces = false;
+        accentsOnly.trimSpaces = false;
+        accentsOnly.custom = false;
+        run("only-accents", L"  Olá ＡＢ  ", L"  Ola ＡＢ  ", accentsOnly);
+
+        triplecopy::TransformOptions fullwidthOnly;
+        fullwidthOnly.accents = false;
+        fullwidthOnly.collapseSpaces = false;
+        fullwidthOnly.trimSpaces = false;
+        fullwidthOnly.custom = false;
+        run("only-fullwidth", L"Olá ＡＢ　！", L"Olá AB !", fullwidthOnly);
+
+        triplecopy::TransformOptions allOff;
+        allOff.accents = false;
+        allOff.fullwidth = false;
+        allOff.collapseSpaces = false;
+        allOff.trimSpaces = false;
+        allOff.custom = false;
+        run("all-off", L"  Olá   全角  ", L"  Olá   全角  ", allOff);
+
+        triplecopy::TransformOptions noCustom;
+        noCustom.collapseSpaces = false;
+        noCustom.custom = false;
+        const triplecopy::Replacements reps{{L'€', L"EUR"}};
+        run("custom-off", L"€5", L"€5", noCustom, reps);
+        triplecopy::TransformOptions withCustom;
+        withCustom.collapseSpaces = false;
+        run("custom-on", L"€5", L"EUR5", withCustom, reps);
     }
 
     std::printf(failures ? "\n%d FAILURE(S)\n" : "\nALL PASSED\n", failures);

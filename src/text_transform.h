@@ -9,13 +9,22 @@ namespace triplecopy {
 // User-defined single-character replacements, applied before the built-in rules.
 using Replacements = std::vector<std::pair<wchar_t, std::wstring>>;
 
-// Cleans copied text:
+// Which cleanup steps to apply. Defaults preserve the original full cleanup.
+struct TransformOptions {
+    bool accents = true;         // Latin accents / ligatures -> plain ASCII
+    bool fullwidth = true;       // full-width characters & punctuation -> half-width
+    bool collapseSpaces = true;  // runs of spaces -> a single space
+    bool trimSpaces = false;     // strip leading / trailing spaces on each line
+    bool custom = true;          // apply user-defined replacements
+};
+
+// Cleans copied text according to `opts`:
 //   0. Custom replacements (optional), applied first
 //   1. Portuguese / Spanish (and other Latin) accented letters -> plain ASCII letters
 //   2. Full-width characters / punctuation -> half-width equivalents
 //   3. Runs of spaces -> a single space (optional)
 //   4. Leading / trailing spaces removed on each line (optional)
-std::wstring TransformText(const std::wstring& input, bool collapseSpaces, bool trimSpaces,
+std::wstring TransformText(const std::wstring& input, const TransformOptions& opts,
                            const Replacements& replacements = {});
 
 }  // namespace triplecopy

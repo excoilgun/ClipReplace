@@ -21,16 +21,32 @@ struct Emitter {
     }
 };
 
+bool IsAccentChar(wchar_t c) {
+    if (c == 0x00AA || c == 0x00BA) return true;
+    if (c >= 0x00C0 && c <= 0x017F) return c != 0x00D7 && c != 0x00F7;
+    return false;
+}
+
+bool IsFullwidthOrPunct(wchar_t c) {
+    if (c == 0x00A0 || c == 0x00A1 || c == 0x00AB || c == 0x00BB || c == 0x00BF) return true;
+    if (c >= 0x2010 && c <= 0x203A) return true;
+    if (c == 0x2212) return true;
+    if (c >= 0x3000 && c <= 0x3017) return true;
+    if (c >= 0xFF01 && c <= 0xFF5E) return true;
+    if (c >= 0xFFE0 && c <= 0xFFE5) return true;
+    return false;
+}
+
 }  // namespace
 
-std::wstring TransformText(const std::wstring& input, bool collapseSpaces, bool trimSpaces,
+std::wstring TransformText(const std::wstring& input, const TransformOptions& opts,
                            const Replacements& replacements) {
     std::wstring out;
     out.reserve(input.size());
-    Emitter e{out, collapseSpaces};
+    Emitter e{out, opts.collapseSpaces};
 
     std::unordered_map<wchar_t, const std::wstring*> custom;
-    if (!replacements.empty()) {
+    if (opts.custom && !replacements.empty()) {
         custom.reserve(replacements.size());
         for (const auto& kv : replacements) custom[kv.first] = &kv.second;
     }
@@ -42,7 +58,11 @@ std::wstring TransformText(const std::wstring& input, bool collapseSpaces, bool 
         if (i == 0 && c == 0xFEFF) continue;
 
         // Combining diacritical marks (decomposed accents): just drop them.
-        if (c >= 0x0300 && c <= 0x036F) continue;
+        if (c >= 0x0300 && c <= 0x036F) {
+            if (opts.accents) continue;
+            e.ch(c);
+            continue;
+        }
 
         // Custom mapping takes precedence over the built-in rules.
         if (!custom.empty()) {
@@ -55,7 +75,17 @@ std::wstring TransformText(const std::wstring& input, bool collapseSpaces, bool 
 
         // Full-width ASCII variants: U+FF01..U+FF5E -> U+0021..U+007E.
         if (c >= 0xFF01 && c <= 0xFF5E) {
-            e.ch(static_cast<wchar_t>(c - 0xFEE0));
+            e.ch(opts.fullwidth ? static_cast<wchar_t>(c - 0xFEE0) : c);
+            continue;
+        }
+
+        // Leave characters belonging to a disabled rule untouched.
+        if (!opts.accents && IsAccentChar(c)) {
+            e.ch(c);
+            continue;
+        }
+        if (!opts.fullwidth && IsFullwidthOrPunct(c)) {
+            e.ch(c);
             continue;
         }
 
@@ -195,7 +225,7 @@ std::wstring TransformText(const std::wstring& input, bool collapseSpaces, bool 
         }
     }
 
-    if (trimSpaces) {
+    if (opts.trimSpaces) {
         // Trim leading/trailing spaces on every line, keeping line breaks
         // (\r\n, \n or \r) intact.
         std::wstring trimmed;

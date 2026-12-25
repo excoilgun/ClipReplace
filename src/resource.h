@@ -15,3 +15,7 @@
 #define IDC_NOTIFY       1008
 #define IDC_HINT_ESC1    1009
 #define IDC_HINT_ESC2    1010
+#define IDC_SINGLE       1011
+#define IDC_ACCENTS      1012
+#define IDC_FULLWIDTH    1013
+#define IDC_CUSTOM       1014

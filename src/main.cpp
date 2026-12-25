@@ -64,15 +64,21 @@ enum MenuId {
 
 struct Config {
     bool enabled = true;
+    bool singlePress = false;
     int intervalMs = kDefaultInterval;
+    bool accents = true;
+    bool fullwidth = true;
     bool collapseSpaces = true;
     bool trimSpaces = false;
+    bool applyCustom = true;
     bool notify = true;
     triplecopy::Replacements replacements;
 
     bool operator==(const Config& o) const {
-        return enabled == o.enabled && intervalMs == o.intervalMs &&
-               collapseSpaces == o.collapseSpaces && trimSpaces == o.trimSpaces &&
+        return enabled == o.enabled && singlePress == o.singlePress &&
+               intervalMs == o.intervalMs && accents == o.accents &&
+               fullwidth == o.fullwidth && collapseSpaces == o.collapseSpaces &&
+               trimSpaces == o.trimSpaces && applyCustom == o.applyCustom &&
                notify == o.notify && replacements == o.replacements;
     }
     bool operator!=(const Config& o) const { return !(*this == o); }
@@ -96,6 +102,9 @@ DWORD g_burstSeq = 0;
 DWORD g_triggerSeq = 0;
 int g_waitMs = 0;
 bool g_dialogOpen = false;
+// Whether the cleanup waiting for the clipboard is a full cleanup (triple press)
+// rather than the selected single-press cleanup.
+bool g_pendingFull = true;
 
 // Text of the last cleanup, kept for the repair window.
 std::wstring g_lastOriginal;
@@ -470,18 +479,30 @@ bool LoadConfig(const std::wstring& path, Config& cfg) {
                 if (EqualsNoCase(key, "Enabled")) {
                     bool b;
                     if (ParseBool(val, b)) cfg.enabled = b;
+                } else if (EqualsNoCase(key, "SinglePress")) {
+                    bool b;
+                    if (ParseBool(val, b)) cfg.singlePress = b;
                 } else if (EqualsNoCase(key, "IntervalMs")) {
                     char* end = nullptr;
                     long n = std::strtol(val.c_str(), &end, 10);
                     if (end != val.c_str() && *end == '\0' && n >= kMinInterval && n <= kMaxInterval) {
                         cfg.intervalMs = static_cast<int>(n);
                     }
+                } else if (EqualsNoCase(key, "Accents")) {
+                    bool b;
+                    if (ParseBool(val, b)) cfg.accents = b;
+                } else if (EqualsNoCase(key, "Fullwidth")) {
+                    bool b;
+                    if (ParseBool(val, b)) cfg.fullwidth = b;
                 } else if (EqualsNoCase(key, "CollapseSpaces")) {
                     bool b;
                     if (ParseBool(val, b)) cfg.collapseSpaces = b;
                 } else if (EqualsNoCase(key, "TrimSpaces")) {
                     bool b;
                     if (ParseBool(val, b)) cfg.trimSpaces = b;
+                } else if (EqualsNoCase(key, "CustomReplace")) {
+                    bool b;
+                    if (ParseBool(val, b)) cfg.applyCustom = b;
                 } else if (EqualsNoCase(key, "Notify")) {
                     bool b;
                     if (ParseBool(val, b)) cfg.notify = b;
@@ -500,12 +521,20 @@ std::string SerializeConfig(const Config& c) {
     s += "[General]\r\n";
     s += "Enabled=";
     s += c.enabled ? "1" : "0";
+    s += "\r\nSinglePress=";
+    s += c.singlePress ? "1" : "0";
     s += "\r\nIntervalMs=";
     s += std::to_string(c.intervalMs);
+    s += "\r\nAccents=";
+    s += c.accents ? "1" : "0";
+    s += "\r\nFullwidth=";
+    s += c.fullwidth ? "1" : "0";
     s += "\r\nCollapseSpaces=";
     s += c.collapseSpaces ? "1" : "0";
     s += "\r\nTrimSpaces=";
     s += c.trimSpaces ? "1" : "0";
+    s += "\r\nCustomReplace=";
+    s += c.applyCustom ? "1" : "0";
     s += "\r\nNotify=";
     s += c.notify ? "1" : "0";
     if (!c.replacements.empty()) {
@@ -561,8 +590,10 @@ bool SaveConfig(const Config& c, std::wstring& err) {
 // ---------------------------------------------------------------- tray
 
 std::wstring TrayTip() {
-    return g_cfg.enabled ? L"ClipReplace：三连 Ctrl+C 整理文本（已启用）"
-                         : L"ClipReplace：三连 Ctrl+C 整理文本（已暂停）";
+    std::wstring tip = g_cfg.singlePress ? L"ClipReplace：Ctrl+C 整理文本"
+                                         : L"ClipReplace：三连 Ctrl+C 整理文本";
+    tip += g_cfg.enabled ? L"（已启用）" : L"（已暂停）";
+    return tip;
 }
 
 bool AddTrayIcon() {
@@ -948,24 +979,41 @@ void ClearRepairWindow() {
     if (g_hwnd) KillTimer(g_hwnd, TIMER_REPAIR);
 }
 
-void ProcessClipboard(bool quiet = false, int tries = 10) {
+void ProcessClipboard(bool quiet = false, int tries = 10, bool full = false) {
     std::wstring text;
     DWORD seq = 0;
     const ClipRead r = ReadClipboardText(text, seq, tries);
     if (r == ClipRead::Failed) return;
     if (r == ClipRead::NoText) {
-        if (!quiet) ShowToast(L"剪贴板中没有文本");
+        // Single-press cleanup runs on every copy, so stay silent when there is
+        // no text (for example copying a file in Explorer).
+        if (!quiet && full) ShowToast(L"剪贴板中没有文本");
         return;
     }
 
     const bool repairing = g_repairUntil != 0 && GetTickCount64() < g_repairUntil;
     if (repairing && text == g_lastCleaned) return;  // already cleaned by an earlier press
 
-    const std::wstring out = triplecopy::TransformText(text, g_cfg.collapseSpaces,
-                                                       g_cfg.trimSpaces, g_cfg.replacements);
+    triplecopy::TransformOptions opts;
+    if (full) {
+        // Triple-press cleanup always runs every rule, independent of the
+        // single-press selection.
+        opts.accents = true;
+        opts.fullwidth = true;
+        opts.collapseSpaces = true;
+        opts.trimSpaces = true;
+        opts.custom = true;
+    } else {
+        opts.accents = g_cfg.accents;
+        opts.fullwidth = g_cfg.fullwidth;
+        opts.collapseSpaces = g_cfg.collapseSpaces;
+        opts.trimSpaces = g_cfg.trimSpaces;
+        opts.custom = g_cfg.applyCustom;
+    }
+    const std::wstring out = triplecopy::TransformText(text, opts, g_cfg.replacements);
     const bool sameAsLast = repairing && out == g_lastCleaned;
     if (out == text) {
-        if (!quiet) ShowToast(L"文本无需整理");
+        if (!quiet && full) ShowToast(L"文本无需整理");
         return;
     }
 
@@ -1009,9 +1057,11 @@ void OnCtrlCPressed() {
     }
     g_lastPressTick = now;
 
-    if (g_pressCount >= 3) {
+    if (g_cfg.singlePress || g_pressCount >= 3) {
         // Restart the settle timer on every press: extra presses join the burst
-        // instead of copying the original text over the cleaned result.
+        // instead of copying the original text over the cleaned result. In
+        // single-press mode the same wait is used so a quick triple press is
+        // still recognized and gets the full cleanup.
         SetTimer(g_hwnd, TIMER_DEBOUNCE, DebounceMs(), nullptr);
     }
 }
@@ -1050,11 +1100,13 @@ LRESULT CALLBACK KeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
                     }
                 }
             } else if (!IsModifierKey(k->vkCode)) {
-                if (g_pressCount >= 3) {
-                    // Another key (typically Ctrl+V) ends the burst: clean now so
+                const int needed = g_cfg.singlePress ? 1 : 3;
+                if (g_pressCount >= needed) {
+                    // Another key (typically Ctrl+V) ends the wait: clean now so
                     // the paste picks up the cleaned text.
+                    const bool full = g_pressCount >= 3;
                     CancelBurst();
-                    ProcessClipboard(true, 3);
+                    ProcessClipboard(true, 3, full);
                 } else {
                     CancelBurst();  // any other key breaks the consecutive sequence
                 }
@@ -1118,8 +1170,12 @@ std::wstring ReplacementsToText(const triplecopy::Replacements& list) {
 
 void FillDialogDefaults(HWND hDlg, const Config& c) {
     CheckDlgButton(hDlg, IDC_ENABLED, c.enabled ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(hDlg, IDC_SINGLE, c.singlePress ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(hDlg, IDC_ACCENTS, c.accents ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(hDlg, IDC_FULLWIDTH, c.fullwidth ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(hDlg, IDC_COLLAPSE, c.collapseSpaces ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(hDlg, IDC_TRIM, c.trimSpaces ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(hDlg, IDC_CUSTOM, c.applyCustom ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(hDlg, IDC_NOTIFY, c.notify ? BST_CHECKED : BST_UNCHECKED);
     SetDlgItemInt(hDlg, IDC_INTERVAL, c.intervalMs, FALSE);
     SetDlgItemTextW(hDlg, IDC_REPLACE, ReplacementsToText(c.replacements).c_str());
@@ -1239,9 +1295,13 @@ INT_PTR CALLBACK SettingsProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM lParam)
                     }
                     Config nc;
                     nc.enabled = IsDlgButtonChecked(hDlg, IDC_ENABLED) == BST_CHECKED;
+                    nc.singlePress = IsDlgButtonChecked(hDlg, IDC_SINGLE) == BST_CHECKED;
                     nc.intervalMs = static_cast<int>(interval);
+                    nc.accents = IsDlgButtonChecked(hDlg, IDC_ACCENTS) == BST_CHECKED;
+                    nc.fullwidth = IsDlgButtonChecked(hDlg, IDC_FULLWIDTH) == BST_CHECKED;
                     nc.collapseSpaces = IsDlgButtonChecked(hDlg, IDC_COLLAPSE) == BST_CHECKED;
                     nc.trimSpaces = IsDlgButtonChecked(hDlg, IDC_TRIM) == BST_CHECKED;
+                    nc.applyCustom = IsDlgButtonChecked(hDlg, IDC_CUSTOM) == BST_CHECKED;
                     nc.notify = IsDlgButtonChecked(hDlg, IDC_NOTIFY) == BST_CHECKED;
                     nc.replacements = reps;
                     const bool wantAutoStart =
@@ -1370,6 +1430,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_TIMER:
             if (wParam == TIMER_DEBOUNCE) {
                 KillTimer(hwnd, TIMER_DEBOUNCE);
+                const bool full = g_pressCount >= 3;
+                g_pendingFull = full;
                 g_pressCount = 0;
                 if (GetClipboardSequenceNumber() == g_burstSeq) {
                     // The copy has not landed yet; keep waiting for it.
@@ -1377,7 +1439,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     g_waitMs = 0;
                     SetTimer(hwnd, TIMER_CLIPBOARD, 60, nullptr);
                 } else {
-                    ProcessClipboard();
+                    ProcessClipboard(false, 10, full);
                 }
             } else if (wParam == TIMER_REPAIR) {
                 KillTimer(hwnd, TIMER_REPAIR);
@@ -1394,7 +1456,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     }
                 } else {
                     KillTimer(hwnd, TIMER_CLIPBOARD);
-                    ProcessClipboard();
+                    ProcessClipboard(false, 10, g_pendingFull);
                 }
             }
             return 0;
