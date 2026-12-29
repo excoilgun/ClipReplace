@@ -271,4 +271,20 @@ std::wstring TransformText(const std::wstring& input, const TransformOptions& op
     return TransformTextMapped(input, opts, replacements, nullptr);
 }
 
+std::wstring TransformAlphanumeric(const std::wstring& input) {
+    TransformOptions opts;
+    opts.custom = false;
+    opts.collapseSpaces = false;
+    std::wstring out = TransformText(input, opts);
+    std::size_t n = 0;
+    for (wchar_t c : out) {
+        if ((c >= L'A' && c <= L'Z') || (c >= L'a' && c <= L'z') ||
+            (c >= L'0' && c <= L'9')) {
+            out[n++] = c;
+        }
+    }
+    out.resize(n);
+    return out;
+}
+
 }  // namespace triplecopy

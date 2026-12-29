@@ -29,6 +29,8 @@ constexpr UINT_PTR TIMER_CLIPBOARD = 1;
 constexpr UINT_PTR TIMER_NOTIFY = 2;
 constexpr UINT_PTR TIMER_DEBOUNCE = 3;
 constexpr UINT_PTR TIMER_REPAIR = 4;
+constexpr UINT_PTR TIMER_THIRDHOLD = 5;
+constexpr UINT_PTR TIMER_REPAIR_RETRY = 6;
 constexpr UINT TRAY_ID = 1;
 
 // The settle wait after a burst must cover the configured press interval:
@@ -44,6 +46,9 @@ constexpr ULONGLONG kRepairWindowMs = 1500;
 constexpr int kMinInterval = 150;
 constexpr int kMaxInterval = 3000;
 constexpr int kDefaultInterval = 230;
+constexpr int kDefaultThirdHold = 600;
+constexpr int kMinThirdHold = 100;
+constexpr int kMaxThirdHold = 10000;
 constexpr DWORD kVkC = 'C';
 
 const wchar_t kWndClass[] = L"ClipReplaceHiddenWindow";
@@ -71,6 +76,7 @@ struct Config {
     bool enabled = true;
     bool singlePress = false;
     int intervalMs = kDefaultInterval;
+    int thirdHoldMs = kDefaultThirdHold;
     bool accents = true;
     bool fullwidth = true;
     bool collapseSpaces = true;
@@ -81,7 +87,7 @@ struct Config {
 
     bool operator==(const Config& o) const {
         return enabled == o.enabled && singlePress == o.singlePress &&
-               intervalMs == o.intervalMs && accents == o.accents &&
+               intervalMs == o.intervalMs && thirdHoldMs == o.thirdHoldMs && accents == o.accents &&
                fullwidth == o.fullwidth && collapseSpaces == o.collapseSpaces &&
                trimSpaces == o.trimSpaces && applyCustom == o.applyCustom &&
                notify == o.notify && replacements == o.replacements;
@@ -101,20 +107,33 @@ std::string g_lastSaved;
 Config g_cfg;
 
 bool g_cDown = false;
+bool g_suppressCRepeatUntilUp = false;
 triplecopy::CopyBurst g_copyBurst;
 DWORD g_burstSeq = 0;
+HWND g_burstSourceWindow = nullptr;
+bool g_burstSourceConsistent = false;
+DWORD g_thirdSeq = 0;
+DWORD g_thirdOwnerPid = 0;
+HWND g_thirdSourceWindow = nullptr;
+HWND g_thirdOwnerWindow = nullptr;
+DWORD g_thirdObservedSeq = 0;
+bool g_thirdInvalid = false;
+bool g_suppressVUntilUp = false;
 DWORD g_triggerSeq = 0;
 int g_waitMs = 0;
 bool g_dialogOpen = false;
-// Whether the cleanup waiting for the clipboard is a full cleanup (triple press)
-// rather than the selected single-press cleanup.
-bool g_pendingFull = true;
+// Retain the exact requested cleanup until delayed clipboard data arrives.
+triplecopy::CopyAction g_pendingAction = triplecopy::CopyAction::None;
 bool g_waitingClipboard = false;
 
 // Text of the last cleanup, kept for the repair window.
 std::wstring g_lastOriginal;
 std::wstring g_lastCleaned;
 ULONGLONG g_repairUntil = 0;
+ULONGLONG g_repairRetryUntil = 0;
+DWORD g_repairOwnerPid = 0;
+HWND g_repairOwnerWindow = nullptr;
+HWND g_repairSourceWindow = nullptr;
 bool g_repairDeferred = false;
 DWORD g_deferredRepairSeq = 0;
 
@@ -495,6 +514,12 @@ bool LoadConfig(const std::wstring& path, Config& cfg) {
                     if (end != val.c_str() && *end == '\0' && n >= kMinInterval && n <= kMaxInterval) {
                         cfg.intervalMs = static_cast<int>(n);
                     }
+                } else if (EqualsNoCase(key, "ThirdHoldMs")) {
+                    char* end = nullptr;
+                    long n = std::strtol(val.c_str(), &end, 10);
+                    if (end != val.c_str() && *end == '\0' && n >= kMinThirdHold && n <= kMaxThirdHold) {
+                        cfg.thirdHoldMs = static_cast<int>(n);
+                    }
                 } else if (EqualsNoCase(key, "Accents")) {
                     bool b;
                     if (ParseBool(val, b)) cfg.accents = b;
@@ -532,6 +557,8 @@ std::string SerializeConfig(const Config& c) {
     s += c.singlePress ? "1" : "0";
     s += "\r\nIntervalMs=";
     s += std::to_string(c.intervalMs);
+    s += "\r\nThirdHoldMs=";
+    s += std::to_string(c.thirdHoldMs);
     s += "\r\nAccents=";
     s += c.accents ? "1" : "0";
     s += "\r\nFullwidth=";
@@ -912,7 +939,7 @@ bool OpenClipboardWithRetry(int tries = 10) {
     return false;
 }
 
-enum class ClipRead { Failed, NoText, Text, Protected, ExcelSingle };
+enum class ClipRead { Failed, NoText, Text, Protected, ExcelSingle, Unrelated };
 enum class ClipWrite { Ok, Memory, Busy, Write, Protected };
 
 static_assert(CF_TEXT == 1 && CF_OEMTEXT == 7 && CF_UNICODETEXT == 13 && CF_LOCALE == 16);
@@ -991,12 +1018,71 @@ bool ClipboardIsExcelSingleCell(std::wstring* cellText = nullptr) {
     return true;
 }
 
+DWORD WindowProcess(HWND hwnd) {
+    DWORD pid = 0;
+    if (hwnd) GetWindowThreadProcessId(hwnd, &pid);
+    return pid;
+}
+
+DWORD ClipboardOwnerProcess() {
+    return WindowProcess(GetClipboardOwner());
+}
+
+// The clipboard owner can be a hidden window (e.g. Office or Chromium).
+// Bind the owner from the preceding verified copy of this same burst if
+// possible; otherwise require its root-owner window to match the source.
+bool SameRootOwner(HWND a, HWND b) {
+    if (!a || !b) return false;
+    if (a == b) return true;
+    const HWND ra = GetAncestor(a, GA_ROOTOWNER);
+    const HWND rb = GetAncestor(b, GA_ROOTOWNER);
+    return ra && rb && ra == rb;
+}
+
+bool ObserveSpecialClipboard() {
+    if (g_thirdInvalid || !g_thirdOwnerPid || !g_thirdSourceWindow) return false;
+    const DWORD seq = GetClipboardSequenceNumber();
+    if (seq == g_thirdSeq) return false;
+    const HWND owner = GetClipboardOwner();
+    if (!owner || !WindowProcess(owner)) return false;  // temporarily unverifiable
+    if (WindowProcess(owner) != g_thirdOwnerPid ||
+        (g_thirdOwnerWindow ? owner != g_thirdOwnerWindow
+                            : !SameRootOwner(owner, g_thirdSourceWindow)) ||
+        (seq != g_thirdObservedSeq &&
+         GetForegroundWindow() != g_thirdSourceWindow)) {
+        // A different owner window, or a new write after the source lost
+        // foreground, cannot safely be attributed to the third Ctrl+C.
+        g_thirdInvalid = true;
+        return false;
+    }
+    g_thirdOwnerWindow = owner;
+    g_thirdObservedSeq = seq;
+    return true;
+}
+
 ClipRead ReadClipboardText(std::wstring& text, DWORD& seq, int tries = 10, bool full = false,
-                           bool allowSingleExcel = false, std::wstring* excelCellText = nullptr) {
+                           bool allowSingleExcel = false, std::wstring* excelCellText = nullptr,
+                           DWORD requiredOwnerPid = 0, bool* nonPlain = nullptr,
+                           DWORD beforeCopySeq = 0, HWND requiredOwnerWindow = nullptr,
+                           DWORD expectedReadSeq = 0) {
     text.clear();
     seq = 0;
     if (!OpenClipboardWithRetry(tries)) return ClipRead::Failed;
     seq = GetClipboardSequenceNumber();
+    // Authenticate clipboard ownership and freshness while locked, not just
+    // when scheduling the cleanup. Never strip an unrelated application's text.
+    if (requiredOwnerPid && (ClipboardOwnerProcess() != requiredOwnerPid ||
+                             (requiredOwnerWindow && GetClipboardOwner() != requiredOwnerWindow) ||
+                             seq == beforeCopySeq)) {
+        CloseClipboard();
+        return ClipRead::Unrelated;
+    }
+    if (expectedReadSeq && seq != expectedReadSeq) {
+        // Changed after the owner observation: retry only after attribution.
+        CloseClipboard();
+        return ClipRead::Failed;
+    }
+    if (nonPlain) *nonPlain = !ClipboardHasOnlyPlainTextFormats();
     if (!IsClipboardFormatAvailable(CF_UNICODETEXT)) {
         CloseClipboard();
         return ClipRead::NoText;
@@ -1010,17 +1096,24 @@ ClipRead ReadClipboardText(std::wstring& text, DWORD& seq, int tries = 10, bool 
         excelSingle = true;
     }
     const bool hasText = ReadUnicodeTextLocked(text);
-    if (excelSingle) seq = GetClipboardSequenceNumber();
+    if (excelSingle || requiredOwnerPid) seq = GetClipboardSequenceNumber();
+    if (requiredOwnerPid && (ClipboardOwnerProcess() != requiredOwnerPid ||
+        (requiredOwnerWindow && GetClipboardOwner() != requiredOwnerWindow))) {
+        CloseClipboard();
+        return ClipRead::Unrelated;
+    }
 
     // Release the clipboard before doing any work so large texts cannot block other apps.
     CloseClipboard();
-    return hasText ? (excelSingle ? ClipRead::ExcelSingle : ClipRead::Text) : ClipRead::NoText;
+    return hasText ? (excelSingle ? ClipRead::ExcelSingle : ClipRead::Text)
+        : (requiredOwnerPid ? ClipRead::Failed : ClipRead::NoText);
 }
 
 // Only rewrite the same verified clipboard. The deliberate full-cleanup
 // action can flatten rich formats; ordinary cleanup and repair cannot.
 ClipWrite WriteClipboardText(const std::wstring& text, DWORD expectedSeq, int tries = 10, bool full = false,
-                             bool excelSingle = false) {
+                             bool excelSingle = false, DWORD requiredOwnerPid = 0,
+                             HWND requiredOwnerWindow = nullptr) {
     const size_t bytes = (text.size() + 1) * sizeof(wchar_t);
     HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, bytes);
     if (!hMem) return ClipWrite::Memory;
@@ -1036,7 +1129,9 @@ ClipWrite WriteClipboardText(const std::wstring& text, DWORD expectedSeq, int tr
         GlobalFree(hMem);
         return ClipWrite::Busy;
     }
-    if (expectedSeq == 0 || GetClipboardSequenceNumber() != expectedSeq) {
+    if (expectedSeq == 0 || GetClipboardSequenceNumber() != expectedSeq ||
+        (requiredOwnerPid && (ClipboardOwnerProcess() != requiredOwnerPid ||
+        (requiredOwnerWindow && GetClipboardOwner() != requiredOwnerWindow)))) {
         CloseClipboard();
         GlobalFree(hMem);
         return ClipWrite::Busy;
@@ -1243,16 +1338,49 @@ void ArmRepairWindow() {
     if (g_hwnd) SetTimer(g_hwnd, TIMER_REPAIR, static_cast<UINT>(kRepairWindowMs + 50), nullptr);
 }
 
+void CancelRepairRetry() {
+    g_repairRetryUntil = 0;
+    if (g_hwnd) KillTimer(g_hwnd, TIMER_REPAIR_RETRY);
+}
+
 void ClearRepairWindow() {
+    CancelRepairRetry();
     g_repairUntil = 0;
+    g_repairOwnerPid = 0;
+    g_repairOwnerWindow = g_repairSourceWindow = nullptr;
     g_repairDeferred = false;
     g_lastOriginal.clear();
     g_lastCleaned.clear();
     if (g_hwnd) KillTimer(g_hwnd, TIMER_REPAIR);
 }
 
-void RepairClipboardIfNeeded() {
-    if (g_repairUntil == 0 || !g_cfg.enabled || g_dialogOpen) return;
+// A temporarily unavailable clipboard must not allow a queued repeat's
+// uncleaned text to escape through immediate paste. Keep a bounded retry
+// only for the special gesture. Return false to suppress this paste.
+bool DeferSpecialRepair() {
+    const ULONGLONG now = GetTickCount64();
+    if (!g_repairRetryUntil) {
+        g_repairRetryUntil = now + 600;
+        ArmRepairWindow();
+    }
+    if (now >= g_repairRetryUntil || !g_hwnd ||
+        !SetTimer(g_hwnd, TIMER_REPAIR_RETRY, 60, nullptr)) {
+        ClearRepairWindow();
+        ShowToast(L"特殊整理修复超时，请重新复制");
+    }
+    return false;
+}
+
+bool RepairClipboardIfNeeded() {
+    if (g_repairUntil == 0 || !g_cfg.enabled || g_dialogOpen) return true;
+    const bool special = g_repairOwnerPid != 0;
+    // A qualified long hold suppresses subsequent C repeat keydowns; keep
+    // its owner-restricted repair guard alive for delayed repeats already
+    // delivered to the source application.
+    if (special && g_suppressCRepeatUntilUp && g_cDown &&
+        GetForegroundWindow() == g_repairSourceWindow && GetTickCount64() >= g_repairUntil) {
+        ArmRepairWindow();
+    }
     // A clipboard change observed during the previous repair window can be
     // deferred while deciding whether the first press becomes a raw copy.
     const bool deferred = g_repairDeferred &&
@@ -1260,44 +1388,101 @@ void RepairClipboardIfNeeded() {
     g_repairDeferred = false;
     if (GetTickCount64() >= g_repairUntil && !deferred) {
         ClearRepairWindow();
-        return;
+        return true;
     }
     std::wstring text;
     DWORD seq = 0;
-    const ClipRead r = ReadClipboardText(text, seq);
+    // The special-mode repair window may only repair a repeat from the
+    // original copying process/window. Ignore our own clipboard update.
+    if (special) {
+        const HWND owner = GetClipboardOwner();
+        if (owner == g_hwnd) {
+            CancelRepairRetry();
+            return true;
+        }
+        if (!owner) return DeferSpecialRepair();
+        if (WindowProcess(owner) != g_repairOwnerPid || owner != g_repairOwnerWindow ||
+            GetForegroundWindow() != g_repairSourceWindow) {
+            ClearRepairWindow();
+            return true;
+        }
+    }
+    bool nonPlain = false;
+    const ClipRead r = ReadClipboardText(text, seq, 10, special,
+                                         false, nullptr, g_repairOwnerPid,
+                                         special ? &nonPlain : nullptr, 0, g_repairOwnerWindow);
+    if (r == ClipRead::Unrelated) {
+        ClearRepairWindow();
+        return true;
+    }
     if (r == ClipRead::Failed) {
+        if (special) return DeferSpecialRepair();
         if (GetTickCount64() >= g_repairUntil) ClearRepairWindow();
-        return;
+        return true;
     }
     if (GetTickCount64() >= g_repairUntil && (!deferred || seq != g_deferredRepairSeq)) {
         ClearRepairWindow();
-        return;
+        return !special;
     }
-    if (r == ClipRead::NoText || r == ClipRead::Protected) {  // non-plain copy
+    if (r == ClipRead::NoText || r == ClipRead::Protected) {
         ClearRepairWindow();
-        return;
+        return true;
     }
-    if (text == g_lastCleaned) {  // our own write
+    if (text == g_lastCleaned && !nonPlain) {
+        if (special && (GetClipboardSequenceNumber() != seq ||
+                        GetClipboardOwner() != g_repairOwnerWindow))
+            return DeferSpecialRepair();
+        CancelRepairRetry();
         if (GetTickCount64() >= g_repairUntil) ClearRepairWindow();
-        return;
+        return true;
     }
     if (text != g_lastOriginal) {             // different text: a fresh copy
         ClearRepairWindow();
-        return;
+        return true;
     }
-    if (WriteClipboardText(g_lastCleaned, seq) == ClipWrite::Ok) {
+    const ClipWrite wr = WriteClipboardText(g_lastCleaned, seq, 10, special,
+                                            false, g_repairOwnerPid, g_repairOwnerWindow);
+    if (wr == ClipWrite::Ok) {
+        CancelRepairRetry();
         ArmRepairWindow();
-    } else {
-        ClearRepairWindow();
+        return true;
     }
+    if (special && wr == ClipWrite::Busy) return DeferSpecialRepair();
+    ClearRepairWindow();
+    if (special) ShowToast(L"特殊整理修复失败，请重新复制");
+    return !special;
 }
 
-void ProcessClipboard(bool quiet = false, int tries = 10, bool full = false) {
+bool ProcessClipboard(bool quiet, int tries, triplecopy::CopyAction action,
+                      bool* retry = nullptr) {
+    if (retry) *retry = false;
+    const bool full = triplecopy::IsFullCleanup(action);
+    const bool alnum = action == triplecopy::CopyAction::AlnumCleanup;
+    if (alnum && (!g_thirdOwnerPid || g_thirdInvalid)) {
+        if (!quiet) ShowToast(L"剪贴板来源已改变，已取消整理");
+        return false;
+    }
+    if (alnum && !ObserveSpecialClipboard()) {
+        if (retry) *retry = !g_thirdInvalid;
+        if (!quiet && g_thirdInvalid) ShowToast(L"剪贴板来源已改变，已取消整理");
+        return false;
+    }
+    bool nonPlain = false;
     std::wstring text;
     DWORD seq = 0;
     std::wstring excelCellText;
-    const ClipRead r = ReadClipboardText(text, seq, tries, full, !full, &excelCellText);
-    if (r == ClipRead::Failed) return;
+    const ClipRead r = ReadClipboardText(text, seq, tries, full, !full, &excelCellText,
+                                         alnum ? g_thirdOwnerPid : 0,
+                                         alnum ? &nonPlain : nullptr,
+                                         alnum ? g_thirdSeq : 0,
+                                         alnum ? g_thirdOwnerWindow : nullptr,
+                                         alnum ? g_thirdObservedSeq : 0);
+    if (r == ClipRead::Failed || r == ClipRead::Unrelated) {
+        if (retry && alnum && r == ClipRead::Failed) *retry = true;
+        if (alnum && !quiet && !(retry && *retry)) ShowToast(r == ClipRead::Unrelated
+            ? L"剪贴板来源已改变，已取消整理" : L"剪贴板被占用，请重试");
+        return false;
+    }
     if (r == ClipRead::Protected) {
         ClearRepairWindow();
         triplecopy::TransformOptions opts;
@@ -1305,19 +1490,25 @@ void ProcessClipboard(bool quiet = false, int tries = 10, bool full = false) {
         opts.collapseSpaces = g_cfg.collapseSpaces; opts.trimSpaces = g_cfg.trimSpaces;
         opts.custom = g_cfg.applyCustom;
         ProcessRichClipboard(seq, opts, g_cfg.replacements, tries);
-        return;
+        return false;
     }
     if (r == ClipRead::NoText) {
+        if (alnum && (GetClipboardSequenceNumber() != seq ||
+                      GetClipboardOwner() != g_thirdOwnerWindow)) {
+            if (retry) *retry = true;
+            return false;
+        }
         // Single-press cleanup runs on every copy, so stay silent when there is
         // no text (for example copying a file in Explorer).
         if (!quiet && full) ShowToast(L"剪贴板中没有文本");
-        return;
+        // No text is not a failed conversion: do not disrupt e.g. file paste.
+        return true;
     }
 
     const bool excelSingle = r == ClipRead::ExcelSingle;
     if (excelSingle) ClearRepairWindow();
     const bool repairing = g_repairUntil != 0 && GetTickCount64() < g_repairUntil;
-    if (repairing && text == g_lastCleaned) return;  // already cleaned by an earlier press
+    if (!alnum && repairing && text == g_lastCleaned) return true;  // already cleaned by an earlier press
 
     triplecopy::TransformOptions opts;
     if (full || excelSingle) {
@@ -1334,35 +1525,60 @@ void ProcessClipboard(bool quiet = false, int tries = 10, bool full = false) {
         opts.trimSpaces = g_cfg.trimSpaces;
         opts.custom = g_cfg.applyCustom;
     }
-    const std::wstring out = triplecopy::TransformText(excelSingle ? excelCellText : text, opts, g_cfg.replacements);
+    const std::wstring out = alnum ? triplecopy::TransformAlphanumeric(text)
+        : triplecopy::TransformText(excelSingle ? excelCellText : text, opts, g_cfg.replacements);
     const bool sameAsLast = repairing && out == g_lastCleaned;
-    if (out == text) {
+    if (out == text && !nonPlain) {
+        if (alnum && (GetClipboardSequenceNumber() != seq ||
+                      GetClipboardOwner() != g_thirdOwnerWindow)) {
+            if (retry) *retry = true;
+            return false;
+        }
+        if (alnum) {
+            // Already-clean text may later be copied again with rich formats
+            // by an auto-repeat that was delivered just before the threshold.
+            g_lastOriginal = text;
+            g_lastCleaned = out;
+            g_repairOwnerPid = g_thirdOwnerPid;
+            g_repairOwnerWindow = g_thirdOwnerWindow;
+            g_repairSourceWindow = g_thirdSourceWindow;
+            ArmRepairWindow();
+        }
         if (!quiet && full) ShowToast(L"文本无需整理");
-        return;
+        return true;
     }
 
     // Do not overwrite the clipboard if another application changed it meanwhile.
-    if (GetClipboardSequenceNumber() != seq) return;
+    if (GetClipboardSequenceNumber() != seq) {
+        if (retry && alnum) *retry = true;
+        return false;
+    }
 
-    const ClipWrite wr = WriteClipboardText(out, seq, tries, full, excelSingle);
+    const ClipWrite wr = WriteClipboardText(out, seq, tries, full, excelSingle,
+                                           alnum ? g_thirdOwnerPid : 0, alnum ? g_thirdOwnerWindow : nullptr);
     if (wr == ClipWrite::Protected) {
         ClearRepairWindow();
-        return;
+        return false;
     }
     if (wr != ClipWrite::Ok) {
+        if (retry && alnum && wr == ClipWrite::Busy) *retry = true;
         // Single-press cleanup is silent; only triple-press reports failures.
-        if (!quiet && full) {
+        if (!quiet && full && !(retry && *retry)) {
             ShowToast(wr == ClipWrite::Memory   ? L"整理失败：内存不足"
                       : wr == ClipWrite::Busy   ? L"整理失败：剪贴板被占用"
                                                 : L"整理失败：无法写入剪贴板");
         }
-        return;
+        return false;
     }
     g_lastOriginal = text;
     g_lastCleaned = out;
+    g_repairOwnerPid = alnum ? g_thirdOwnerPid : 0;
+    g_repairOwnerWindow = alnum ? g_thirdOwnerWindow : nullptr;
+    g_repairSourceWindow = alnum ? g_thirdSourceWindow : nullptr;
     ArmRepairWindow();
     // Single-press cleanup never shows a toast; triple-press keeps its messages.
-    if (!quiet && full && !sameAsLast) ShowToast(L"已整理剪贴板文本");
+    if (!quiet && full && !sameAsLast) ShowToast(alnum ? L"已仅保留字母和数字" : L"已整理剪贴板文本");
+    return true;
 }
 
 // ---------------------------------------------------------------- trigger
@@ -1383,13 +1599,39 @@ void OnCtrlCPressed() {
     // A later copy supersedes a delayed cleanup of an earlier copy.
     CancelPendingClipboard();
     const ULONGLONG now = GetTickCount64();
+    const HWND sourceWindow = GetForegroundWindow();
     if (!g_copyBurst.Press(now, static_cast<unsigned>(g_cfg.intervalMs))) {
+        CancelRepairRetry();
+        g_burstSourceWindow = sourceWindow;
+        g_burstSourceConsistent = sourceWindow != nullptr;
         // A new gesture supersedes the previous deferred clipboard change.
         g_repairDeferred = false;
-        if (g_hwnd) KillTimer(g_hwnd, TIMER_DEBOUNCE);
+        if (g_hwnd) {
+            KillTimer(g_hwnd, TIMER_DEBOUNCE);
+            KillTimer(g_hwnd, TIMER_THIRDHOLD);
+        }
         g_burstSeq = GetClipboardSequenceNumber();
+    } else if (!sourceWindow || sourceWindow != g_burstSourceWindow) {
+        // A preceding copy in another window, even with the same PID,
+        // cannot establish the hidden clipboard owner of this third press.
+        g_burstSourceConsistent = false;
     }
 
+    // Capture the sequence immediately before the third copy so the
+    // long-press mode never falls back to an earlier clipboard result.
+    if (g_copyBurst.thirdDown) {
+        g_thirdSeq = GetClipboardSequenceNumber();
+        g_thirdObservedSeq = g_thirdSeq;
+        g_thirdSourceWindow = sourceWindow;
+        g_thirdOwnerPid = WindowProcess(g_thirdSourceWindow);
+        const HWND owner = GetClipboardOwner();
+        g_thirdOwnerWindow = (g_burstSourceConsistent && g_thirdSeq != g_burstSeq &&
+            WindowProcess(owner) == g_thirdOwnerPid) ? owner : nullptr;
+        g_thirdInvalid = !g_thirdOwnerPid || !g_burstSourceConsistent;
+        // Independent from ordinary burst debounce: long hold starts as
+        // soon as the configured deadline is reached, while C is still down.
+        if (g_hwnd) SetTimer(g_hwnd, TIMER_THIRDHOLD, static_cast<UINT>(g_cfg.thirdHoldMs), nullptr);
+    }
     const auto action = g_copyBurst.Action(g_cfg.singlePress);
     if (action == triplecopy::CopyAction::Bypass) {
         // Before the second Ctrl+C reaches the source app, stop the old
@@ -1404,10 +1646,96 @@ void OnCtrlCPressed() {
     }
 }
 
+void OnThirdReleased() {
+    const ULONGLONG now = GetTickCount64();
+    if (!g_copyBurst.ReleaseThird(now, static_cast<unsigned>(g_cfg.thirdHoldMs))) return;
+    if (g_hwnd) KillTimer(g_hwnd, TIMER_THIRDHOLD);
+    if (g_hwnd && g_cfg.enabled && !g_dialogOpen) {
+        if (g_copyBurst.longThird) {
+            // Threshold reached but the timer callback was delayed. Trigger
+            // on the next message rather than reverting to full cleanup.
+            if (g_cDown) g_suppressCRepeatUntilUp = true;
+            SetTimer(g_hwnd, TIMER_THIRDHOLD, 1, nullptr);
+        } else {
+            const UINT remaining = g_copyBurst.SettleRemaining(now, DebounceMs());
+            SetTimer(g_hwnd, TIMER_DEBOUNCE, remaining ? remaining : 1, nullptr);
+        }
+    }
+}
+
 void CancelBurst() {
     g_copyBurst.Clear();
-    if (g_hwnd) KillTimer(g_hwnd, TIMER_DEBOUNCE);
+    if (g_hwnd) {
+        KillTimer(g_hwnd, TIMER_DEBOUNCE);
+        KillTimer(g_hwnd, TIMER_THIRDHOLD);
+    }
     CancelPendingClipboard();
+}
+
+// Preserve a late third copy rather than dropping it on immediate paste.
+void WaitForSpecialClipboard() {
+    g_pendingAction = triplecopy::CopyAction::AlnumCleanup;
+    g_triggerSeq = g_thirdSeq;
+    g_waitMs = 0;
+    g_waitingClipboard = SetTimer(g_hwnd, TIMER_CLIPBOARD, 60, nullptr) != 0;
+}
+
+// Consume the qualified burst once, before keyup. The physical third C
+// keydown already reached the source; suppress only subsequent auto-repeat
+// keydowns until that C is released. Any queued repeats are repaired using
+// the original-owner, same-original guard; no synthetic keys are injected.
+void ActivateLongHold() {
+    if (g_cDown) g_suppressCRepeatUntilUp = true;
+    g_copyBurst.Clear();
+    if (g_hwnd) {
+        KillTimer(g_hwnd, TIMER_DEBOUNCE);
+        KillTimer(g_hwnd, TIMER_THIRDHOLD);
+    }
+    if (g_thirdInvalid) {
+        ShowToast(L"剪贴板来源已改变，已取消整理");
+        return;
+    }
+    if (GetClipboardSequenceNumber() == g_thirdSeq) {
+        WaitForSpecialClipboard();
+        return;
+    }
+    bool retry = false;
+    ProcessClipboard(false, 3, triplecopy::CopyAction::AlnumCleanup, &retry);
+    if (retry) WaitForSpecialClipboard();
+}
+
+// The keyboard hook must not stall for an indefinite Office/browser copy.
+// Wait briefly for an already requested copy to land. If it is still pending,
+// suppress just this explicit Ctrl+V rather than pasting stale content or
+// injecting a delayed paste into a possibly different window. The existing
+// asynchronous clipboard timer continues, and the user can paste again.
+bool TryImmediateSpecialPaste() {
+    constexpr unsigned kMaxPasteWaitMs = 150;
+    const ULONGLONG until = GetTickCount64() + kMaxPasteWaitMs;
+    while (!g_thirdInvalid && GetClipboardSequenceNumber() == g_thirdSeq &&
+           GetTickCount64() < until) Sleep(10);
+    if (!g_thirdInvalid && GetClipboardSequenceNumber() != g_thirdSeq) {
+        bool retry = false;
+        if (ProcessClipboard(true, 3, triplecopy::CopyAction::AlnumCleanup, &retry)) {
+            CancelPendingClipboard();
+            return true;
+        }
+        if (retry) {
+            if (!g_waitingClipboard) WaitForSpecialClipboard();
+            ShowToast(L"等待复制完成，请稍后再粘贴");
+        } else {
+            CancelPendingClipboard();
+            ShowToast(L"整理未完成，请重新复制后粘贴");
+        }
+    } else if (!g_thirdInvalid) {
+        if (!g_waitingClipboard) WaitForSpecialClipboard();
+        ShowToast(L"等待复制完成，请稍后再粘贴");
+    } else {
+        CancelPendingClipboard();
+        ShowToast(L"剪贴板来源已改变，请重新复制");
+    }
+    g_suppressVUntilUp = true;
+    return false;
 }
 
 bool IsModifierKey(DWORD vk) {
@@ -1426,7 +1754,11 @@ LRESULT CALLBACK KeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
     if (nCode == HC_ACTION) {
         const auto* k = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lParam);
         if (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN) {
+            if (k->vkCode == 'V' && g_suppressVUntilUp) return 1;
             if (k->vkCode == kVkC) {
+                // Once special cleanup has triggered, the source must not
+                // receive further repeated Ctrl+C keydowns that undo it.
+                if (g_cDown && g_suppressCRepeatUntilUp) return 1;
                 // Ignore auto-repeat while C is held down.
                 if (!(k->flags & LLKHF_UP) && !g_cDown) {
                     g_cDown = true;
@@ -1439,8 +1771,34 @@ LRESULT CALLBACK KeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
                     }
                 }
             } else if (!IsModifierKey(k->vkCode)) {
+                // An immediate paste or other non-modifier ends the hold.
+                OnThirdReleased();
                 const auto action = g_copyBurst.Action(g_cfg.singlePress);
-                if (g_copyBurst.count > 0) {
+                const bool isPaste = k->vkCode == 'V' &&
+                    (GetAsyncKeyState(VK_CONTROL) & 0x8000) &&
+                    !(GetAsyncKeyState(VK_MENU) & 0x8000) &&
+                    !(GetAsyncKeyState(VK_SHIFT) & 0x8000) &&
+                    !(GetAsyncKeyState(VK_LWIN) & 0x8000) &&
+                    !(GetAsyncKeyState(VK_RWIN) & 0x8000);
+                if (isPaste && g_copyBurst.count == 0 && !g_waitingClipboard &&
+                    g_repairOwnerPid && g_repairUntil) {
+                    // A delayed repeat from before the hold threshold may
+                    // have landed just before this paste's hook callback.
+                    if (!RepairClipboardIfNeeded()) {
+                        g_suppressVUntilUp = true;
+                        ShowToast(L"等待剪贴板整理，请稍后再粘贴");
+                        return 1;
+                    }
+                }
+                if (isPaste && (action == triplecopy::CopyAction::AlnumCleanup ||
+                    (g_waitingClipboard && g_pendingAction == triplecopy::CopyAction::AlnumCleanup))) {
+                    g_copyBurst.Clear();
+                    if (g_hwnd) {
+                        KillTimer(g_hwnd, TIMER_DEBOUNCE);
+                        KillTimer(g_hwnd, TIMER_THIRDHOLD);
+                    }
+                    if (!TryImmediateSpecialPaste()) return 1;
+                } else if (g_copyBurst.count > 0) {
                     // End the burst now for an immediate paste. Exactly two
                     // presses are a bypass, not a single-press cleanup.
                     const bool single = g_copyBurst.count == 1;
@@ -1449,12 +1807,35 @@ LRESULT CALLBACK KeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
                         RepairClipboardIfNeeded();
                     }
                     if (triplecopy::IsCleanup(action)) {
-                        ProcessClipboard(true, 3, action == triplecopy::CopyAction::FullCleanup);
+                        if (action == triplecopy::CopyAction::AlnumCleanup &&
+                            GetClipboardSequenceNumber() == g_thirdSeq && !g_thirdInvalid) {
+                            WaitForSpecialClipboard();
+                        } else {
+                            bool retry = false;
+                            ProcessClipboard(true, 3, action, &retry);
+                            if (retry) WaitForSpecialClipboard();
+                        }
                     }
                 }
             }
         } else if (wParam == WM_KEYUP || wParam == WM_SYSKEYUP) {
-            if (k->vkCode == kVkC) g_cDown = false;
+            if (k->vkCode == 'V' && g_suppressVUntilUp) {
+                g_suppressVUntilUp = false;
+                return 1;
+            }
+            if (k->vkCode == kVkC) {
+                const bool wasSpecial = g_suppressCRepeatUntilUp;
+                g_cDown = false;
+                g_suppressCRepeatUntilUp = false;
+                OnThirdReleased();
+                if (wasSpecial && g_repairOwnerPid && g_repairUntil &&
+                    GetForegroundWindow() == g_repairSourceWindow) ArmRepairWindow();
+            } else if (k->vkCode == VK_CONTROL ||
+                       (k->vkCode == VK_LCONTROL && !(GetAsyncKeyState(VK_RCONTROL) & 0x8000)) ||
+                       (k->vkCode == VK_RCONTROL && !(GetAsyncKeyState(VK_LCONTROL) & 0x8000))) {
+                // Releasing Ctrl before C also ends the chord.
+                OnThirdReleased();
+            }
         }
     }
     return CallNextHookEx(nullptr, nCode, wParam, lParam);
@@ -1520,6 +1901,7 @@ void FillDialogDefaults(HWND hDlg, const Config& c) {
     CheckDlgButton(hDlg, IDC_CUSTOM, c.applyCustom ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(hDlg, IDC_NOTIFY, c.notify ? BST_CHECKED : BST_UNCHECKED);
     SetDlgItemInt(hDlg, IDC_INTERVAL, c.intervalMs, FALSE);
+    SetDlgItemInt(hDlg, IDC_THIRDHOLD, c.thirdHoldMs, FALSE);
     SetDlgItemTextW(hDlg, IDC_REPLACE, ReplacementsToText(c.replacements).c_str());
 }
 
@@ -1586,6 +1968,7 @@ INT_PTR CALLBACK SettingsProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM lParam)
             CheckDlgButton(hDlg, IDC_AUTOSTART,
                            IsAutoStartEnabled() ? BST_CHECKED : BST_UNCHECKED);
             SendDlgItemMessageW(hDlg, IDC_INTERVAL, EM_SETLIMITTEXT, 4, 0);
+            SendDlgItemMessageW(hDlg, IDC_THIRDHOLD, EM_SETLIMITTEXT, 5, 0);
             // Escape hints are set here so the resource compiler cannot turn
             // the backslash sequences into real control characters.
             SetDlgItemTextW(hDlg, IDC_HINT_ESC1,
@@ -1617,6 +2000,16 @@ INT_PTR CALLBACK SettingsProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM lParam)
                         SendDlgItemMessageW(hDlg, IDC_INTERVAL, EM_SETSEL, 0, -1);
                         return TRUE;
                     }
+                    const UINT hold = GetDlgItemInt(hDlg, IDC_THIRDHOLD, &ok, FALSE);
+                    if (!ok || hold < static_cast<UINT>(kMinThirdHold) ||
+                        hold > static_cast<UINT>(kMaxThirdHold)) {
+                        const std::wstring msg = L"第三次长按阈值请输入 " + std::to_wstring(kMinThirdHold) +
+                                                 L"–" + std::to_wstring(kMaxThirdHold) + L" 之间的整数（毫秒）。";
+                        MessageBoxW(hDlg, msg.c_str(), L"ClipReplace", MB_ICONINFORMATION | MB_OK);
+                        SetFocus(GetDlgItem(hDlg, IDC_THIRDHOLD));
+                        SendDlgItemMessageW(hDlg, IDC_THIRDHOLD, EM_SETSEL, 0, -1);
+                        return TRUE;
+                    }
                     const int replaceLen = GetWindowTextLengthW(GetDlgItem(hDlg, IDC_REPLACE));
                     std::wstring replaceText(static_cast<size_t>(replaceLen) + 1, L'\0');
                     GetDlgItemTextW(hDlg, IDC_REPLACE, &replaceText[0],
@@ -1639,6 +2032,7 @@ INT_PTR CALLBACK SettingsProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM lParam)
                     nc.enabled = IsDlgButtonChecked(hDlg, IDC_ENABLED) == BST_CHECKED;
                     nc.singlePress = IsDlgButtonChecked(hDlg, IDC_SINGLE) == BST_CHECKED;
                     nc.intervalMs = static_cast<int>(interval);
+                    nc.thirdHoldMs = static_cast<int>(hold);
                     nc.accents = IsDlgButtonChecked(hDlg, IDC_ACCENTS) == BST_CHECKED;
                     nc.fullwidth = IsDlgButtonChecked(hDlg, IDC_FULLWIDTH) == BST_CHECKED;
                     nc.collapseSpaces = IsDlgButtonChecked(hDlg, IDC_COLLAPSE) == BST_CHECKED;
@@ -1779,9 +2173,30 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
 
         case WM_TIMER:
-            if (wParam == TIMER_DEBOUNCE) {
+            if (wParam == TIMER_THIRDHOLD) {
+                KillTimer(hwnd, TIMER_THIRDHOLD);
+                if (!g_cfg.enabled || g_dialogOpen || g_copyBurst.count < 3) return 0;
+                const ULONGLONG now = GetTickCount64();
+                if (g_copyBurst.thirdDown && !g_copyBurst.longThird) {
+                    const UINT remaining = g_copyBurst.HoldRemaining(now, g_cfg.thirdHoldMs);
+                    if (remaining) {
+                        SetTimer(hwnd, TIMER_THIRDHOLD, remaining, nullptr);
+                        return 0;
+                    }
+                    g_copyBurst.PromoteThird(now, g_cfg.thirdHoldMs);
+                }
+                if (g_copyBurst.longThird) ActivateLongHold();
+            } else if (wParam == TIMER_DEBOUNCE) {
                 KillTimer(hwnd, TIMER_DEBOUNCE);
                 if (!g_cfg.enabled || g_dialogOpen || g_copyBurst.count == 0) return 0;
+                // A qualified hold wins even if ordinary debounce was queued
+                // before its threshold callback. Short holds keep the original
+                // full-cleanup behavior.
+                if (g_copyBurst.longThird) {
+                    ActivateLongHold();
+                    return 0;
+                }
+                if (g_copyBurst.thirdDown) return 0;
                 // A WM_TIMER already queued before a second or third press
                 // may survive KillTimer/SetTimer. Never settle the new burst
                 // before its own deadline.
@@ -1797,25 +2212,78 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     RepairClipboardIfNeeded();
                 }
                 if (!triplecopy::IsCleanup(action)) return 0;
-                const bool full = action == triplecopy::CopyAction::FullCleanup;
-                g_pendingFull = full;
-                if (GetClipboardSequenceNumber() == g_burstSeq) {
+                g_pendingAction = action;
+                if (action == triplecopy::CopyAction::AlnumCleanup && g_thirdInvalid) {
+                    ShowToast(L"剪贴板来源已改变，已取消整理");
+                    return 0;
+                }
+                const DWORD expectedSeq = action == triplecopy::CopyAction::AlnumCleanup
+                    ? g_thirdSeq : g_burstSeq;
+                if (GetClipboardSequenceNumber() == expectedSeq) {
                     // The copy has not landed yet; keep waiting for it.
-                    g_triggerSeq = g_burstSeq;
+                    g_triggerSeq = expectedSeq;
                     g_waitMs = 0;
                     g_waitingClipboard = SetTimer(hwnd, TIMER_CLIPBOARD, 60, nullptr) != 0;
                 } else {
-                    ProcessClipboard(false, 10, full);
+                    bool retry = false;
+                    ProcessClipboard(false, 10, action, &retry);
+                    if (retry) WaitForSpecialClipboard();
                 }
             } else if (wParam == TIMER_REPAIR) {
                 KillTimer(hwnd, TIMER_REPAIR);
-                if (GetTickCount64() >= g_repairUntil && !g_repairDeferred) ClearRepairWindow();
+                if (GetTickCount64() >= g_repairUntil && !g_repairDeferred) {
+                    if (g_repairOwnerPid && g_suppressCRepeatUntilUp && g_cDown &&
+                        GetForegroundWindow() == g_repairSourceWindow) ArmRepairWindow();
+                    else ClearRepairWindow();
+                }
+            } else if (wParam == TIMER_REPAIR_RETRY) {
+                KillTimer(hwnd, TIMER_REPAIR_RETRY);
+                // A later explicit copy gesture can become raw double-copy;
+                // let its normal burst logic decide before any repair.
+                if (!g_repairRetryUntil || !g_repairOwnerPid ||
+                    !g_cfg.enabled || g_dialogOpen || g_copyBurst.count > 0 ||
+                    g_waitingClipboard) {
+                    CancelRepairRetry();
+                    return 0;
+                }
+                RepairClipboardIfNeeded();
             } else if (wParam == TIMER_CLIPBOARD) {
                 if (!g_waitingClipboard || !g_cfg.enabled || g_dialogOpen) {
                     CancelPendingClipboard();
                     return 0;
                 }
                 const DWORD seq = GetClipboardSequenceNumber();
+                if (g_pendingAction == triplecopy::CopyAction::AlnumCleanup && g_thirdInvalid) {
+                    CancelPendingClipboard();
+                    ShowToast(L"剪贴板来源已改变，已取消整理");
+                    return 0;
+                }
+                if (g_pendingAction == triplecopy::CopyAction::AlnumCleanup) {
+                    // In contrast to ordinary cleanup, preserve the bounded
+                    // asynchronous wait if the source owns a temporarily
+                    // busy clipboard or delayed rendering has not succeeded.
+                    if (seq != g_triggerSeq) {
+                        bool retry = false;
+                        if (ProcessClipboard(true, 3, g_pendingAction, &retry)) {
+                            CancelPendingClipboard();
+                            ShowToast(L"特殊整理完成");
+                            return 0;
+                        }
+                        if (!retry) {
+                            CancelPendingClipboard();
+                            ShowToast(L"整理未完成，请重新复制");
+                            return 0;
+                        }
+                    }
+                    if (g_waitMs >= 600) {
+                        CancelPendingClipboard();
+                        ShowToast(L"复制或整理超时，请重新复制");
+                    } else {
+                        g_waitMs += 60;
+                        SetTimer(hwnd, TIMER_CLIPBOARD, 60, nullptr);
+                    }
+                    return 0;
+                }
                 if (seq == g_triggerSeq) {
                     if (g_waitMs < 600) {
                         g_waitMs += 60;
@@ -1826,12 +2294,19 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     }
                 } else {
                     CancelPendingClipboard();
-                    ProcessClipboard(false, 10, g_pendingFull);
+                    ProcessClipboard(false, 10, g_pendingAction);
                 }
             }
             return 0;
 
         case WM_CLIPBOARDUPDATE:
+            // Detect an unrelated owner even if a later auto-repeat copies
+            // again. Do not allow the special gesture to modify such data.
+            if ((g_copyBurst.thirdDown || g_copyBurst.longThird ||
+                 (g_waitingClipboard && g_pendingAction == triplecopy::CopyAction::AlnumCleanup)) &&
+                GetClipboardSequenceNumber() != g_thirdSeq) {
+                ObserveSpecialClipboard();
+            }
             // An explicit first press might become a raw double-copy. Wait
             // until that burst settles instead of rewriting its clipboard.
             if (g_copyBurst.count == 0) {
@@ -1850,6 +2325,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_DESTROY:
             KillTimer(hwnd, TIMER_CLIPBOARD);
             KillTimer(hwnd, TIMER_DEBOUNCE);
+            KillTimer(hwnd, TIMER_THIRDHOLD);
             ClearRepairWindow();
             RemoveClipboardFormatListener(hwnd);
             if (g_toast) {

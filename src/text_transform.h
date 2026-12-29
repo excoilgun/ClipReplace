@@ -28,6 +28,10 @@ struct TransformOptions {
 std::wstring TransformText(const std::wstring& input, const TransformOptions& opts,
                            const Replacements& replacements = {});
 
+// Normalize full-width ASCII and Latin accents, then keep ASCII letters and
+// digits only. Custom replacement rules are intentionally not applied.
+std::wstring TransformAlphanumeric(const std::wstring& input);
+
 // Optional source position for every output character, used to retain rich-text runs.
 std::wstring TransformTextMapped(const std::wstring& input, const TransformOptions& opts,
                                  const Replacements& replacements,

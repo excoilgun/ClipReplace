@@ -39,6 +39,33 @@ static void check(const char* name, const std::wstring& in, const std::wstring& 
 }
 
 int main() {
+    {
+        using triplecopy::TransformAlphanumeric;
+        const std::pair<std::wstring, std::wstring> cases[] = {
+            {L" IM 28190/26-ABC_12.3\r\n!?", L"IM2819026ABC123"},
+            {L"ＡＢＣ１２３  é Ç ß 中文 😀", L"ABC123eCss"},
+            {L"MX-12 / $ € . , \t\n", L"MX12"},
+            {L"中文\n — \t 😀", L""},
+            {L"aBc0123456789XYZ", L"aBc0123456789XYZ"},
+            {L"", L""}
+        };
+        for (const auto& c : cases) {
+            const auto got = TransformAlphanumeric(c.first);
+            if (got != c.second) {
+                ++failures;
+                std::printf("FAIL alphanumeric: %s vs %s\n", toUtf8(got).c_str(), toUtf8(c.second).c_str());
+            }
+        }
+        // Exhaustive output alphabet across BMP characters, including
+        // surrogate code units for Windows wchar_t.
+        std::wstring all;
+        for (unsigned c = 1; c <= 0xffff; ++c) all.push_back(static_cast<wchar_t>(c));
+        for (wchar_t c : TransformAlphanumeric(all)) {
+            if (!((c >= L'A' && c <= L'Z') || (c >= L'a' && c <= L'z') ||
+                  (c >= L'0' && c <= L'9'))) ++failures;
+        }
+    }
+
     check("portuguese", L"Olá, você está bem? Ação, coração, pão, mãe, português, não!",
           L"Ola, voce esta bem? Acao, coracao, pao, mae, portugues, nao!");
     check("spanish", L"¡Hola! ¿Qué tal? Niño, pingüino, España, árbol, camión, Perú.",

@@ -9,12 +9,13 @@
 ### 功能
 
 - 托盘常驻，无主窗口；右键托盘图标打开菜单，双击图标打开设置。
-- 连续按 3 次 `Ctrl+C`（相邻两次间隔不超过设定值，默认 230 ms）触发整理；第 3 次复制照常完成，连击停下来后才处理剪贴板。等待时间取「连按间隔 + 40 ms」，且不少于 220 ms（默认间隔对应约 270 ms），保证按设定仍算连按的后续按键不会晚于等待结束。
+- 连续按 3 次 `Ctrl+C`（相邻两次间隔不超过设定值，默认 230 ms）触发整理；普通第三次短按复制照常完成，连击停下来后才处理剪贴板；长按第三次时改由独立计时器立即触发。等待时间取「连按间隔 + 40 ms」，且不少于 220 ms（默认间隔对应约 270 ms），保证按设定仍算连按的后续按键不会晚于等待结束。
 - 三连按达到完整整理条件后再多按一两下也不会把结果冲掉：停顿前多按的 `Ctrl+C` 会并入同一次连击，只整理最后复制的内容；整理完成后 1.5 秒内若又复制回**同一段原文**，会自动把整理结果写回剪贴板（明确两连按原样复制时除外；这段时间内复制的是**别的内容**，则视为新复制，完全不处理、也不改写）。连击后立刻按其他键（例如马上 `Ctrl+V`）会提前结束等待并立即整理，避免粘贴到原文。
-- **可选单次触发**：在设置窗口勾选「单次 Ctrl+C 即触发」后，单次 `Ctrl+C` 复制后自动按「单次触发整理内容」里勾选的项目整理。不勾选时仍为三连按触发（默认）。**三连按不受单次触发选项影响，始终执行完整整理**（变音字母转英文、全角转半角、合并连续空格、去除每行首尾空格、应用自定义替换映射）。单次触发整理**完全静默**，不会弹出任何通知（包括没有文本、无需整理或整理失败）；三连按的通知行为保持不变。
-- **两连按原样复制**：在设定的连按间隔内连续按两次 `Ctrl+C` 后停下，即可跳过本次全部整理、取消正在等待的旧整理和自动回写，不修改第二次复制的剪贴板格式或内容，也不弹通知。立即 `Ctrl+V` 同样有效；继续第三次或更多次按键仍触发完整整理。两种触发模式均适用。
-- **单次富文本整理**：仅改单次复制中支持的 HTML/RTF 文字内容，保留原格式；若包含未知或原生专用格式（例如 Excel 的 BIFF），则安全跳过本次单次整理。仅当确认 Excel 原生复制且 HTML、Unicode 文本共同证实只选中一个普通或合并单元格时，单次触发改为静默完整整理。合并格所覆盖的空白行列只作为占位，不会保留在整理后的内容中；多个独立单元格（即使含空白单元格）保持原样。两连按仍原样复制，三连按仍按原机制完整整理成纯文本。
-- 整理规则（「文本整理」里的每一项只作用于单次触发；三连按始终全部执行）：
+- **可选单次触发**：在设置窗口勾选「单次 Ctrl+C 即触发」后，单次 `Ctrl+C` 复制后自动按「单次触发整理内容」里勾选的项目整理。不勾选时仍为三连按触发（默认）。**三连按第三次短按不受单次触发选项影响，执行完整整理**（变音字母转英文、全角转半角、合并连续空格、去除每行首尾空格、应用自定义替换映射）。单次触发整理**完全静默**，不会弹出任何通知（包括没有文本、无需整理或整理失败）；三连按的通知行为保持不变。
+- **两连按原样复制**：在设定的连按间隔内连续按两次 `Ctrl+C` 后停下，即可跳过本次全部整理、取消正在等待的旧整理和自动回写，不修改第二次复制的剪贴板格式或内容，也不弹通知。立即 `Ctrl+V` 同样有效；继续第三次短按仍触发完整整理；第三次长按则触发纯字母数字整理。两种触发模式均适用。
+- **单次富文本整理**：仅改单次复制中支持的 HTML/RTF 文字内容，保留原格式；若包含未知或原生专用格式（例如 Excel 的 BIFF），则安全跳过本次单次整理。仅当确认 Excel 原生复制且 HTML、Unicode 文本共同证实只选中一个普通或合并单元格时，单次触发改为静默完整整理。合并格所覆盖的空白行列只作为占位，不会保留在整理后的内容中；多个独立单元格（即使含空白单元格）保持原样。两连按仍原样复制，三连按第三次短按仍按原机制完整整理成纯文本。
+- **第三次长按特殊整理**：快速按两次 `Ctrl+C`，第三次按住至少 600 ms（阈值可在设置中自定义为 100–10000 ms），达到阈值立即整理（无需松手）成仅含 `A-Z`、`a-z` 和 `0-9` 的纯文本。先将全角英数和拉丁变音字母正常转为半角英文，再删除所有其他字符（包括空格、换行、标点、中文、表情）；不应用自定义替换。单次、双次、普通三连按和长按第一、二、四次不受影响。若长按后的复制仍未到达，立即 Ctrl+V 会短暂等待；仍未就绪时本次粘贴会安全暂停，待提示后再次粘贴，避免误贴旧内容。触发后抑制第三次按住产生的后续自动重复复制，避免整理结果被覆盖。三次按键必须来自同一个前台窗口。无关应用或不同剪贴板所有者窗口抢写时取消特殊整理；Windows 无法证明同一隐藏所有者窗口内部的写入来源，故来源无法核实或来源窗口切换后出现新写入时也会安全取消。
+- 整理规则（「文本整理」里的每一项只作用于单次触发；三连按第三次短按始终全部执行）：
   1. 葡萄牙语、西班牙语及其他拉丁变音字母转成对应的英文字母：`á→a`、`é→e`、`í→i`、`ó→o`、`ú→u`、`ã→a`、`õ→o`、`ç→c`、`ñ→n`、`ü→u`、`ß→ss`、`æ→ae`、`œ→oe` 等，大小写对应保留；`¡→!`、`¿→?`、`º→o`、`ª→a`；组合变音符号（如 `a` + U+0301）会去掉变音符。
   2. 全角字符和标点转成半角：`Ａ→A`、`１→1`、`！→!`、`？→?`、`，→,`、`。→.`、`；→;`、`：→:`、`（）→()`、`【】→[]`、`《》→<>`、`「」→""`、`『』→''`、全角空格→空格、弯引号→直引号、破折号→`-`、省略号→`...` 等。
   3. 连续空格只保留一个（可关闭）；每行首尾空格可一并去除（可开启，默认关闭），换行符本身保留（兼容 `\r\n`、`\n`、`\r`）。
@@ -32,7 +33,7 @@
 3. 右键托盘图标：
    - **启用文本整理**：勾选切换启用/暂停，切换后立即保存到配置。
    - **开机自动启动**：勾选切换是否随 Windows 登录自动启动，无需管理员权限。
-   - **设置...**：开关功能、单次/三连触发、设置连按间隔（150–3000 毫秒）、勾选单次触发要执行的整理项目（变音字母转英文、全角转半角、合并连续空格、去除每行首尾空格、应用自定义替换映射；三连按始终执行全部项目）、编辑自定义替换映射、开关右下角通知，可恢复默认。
+   - **设置...**：开关功能、单次/三连触发、设置连按间隔（150–3000 毫秒）和第三次长按阈值（100–10000 毫秒）、勾选单次触发要执行的整理项目（变音字母转英文、全角转半角、合并连续空格、去除每行首尾空格、应用自定义替换映射；三连按第三次短按执行全部项目）、编辑自定义替换映射、开关右下角通知，可恢复默认。
    - **重新加载配置**：从磁盘重新读取 `ClipReplace.ini`，不写盘。
    - **打开程序所在目录**：在资源管理器中打开 exe 所在文件夹，并选中 `ClipReplace.exe`。
    - **退出**：移除托盘图标并退出。
@@ -64,6 +65,7 @@
 Enabled=1
 SinglePress=0
 IntervalMs=230
+ThirdHoldMs=600
 Accents=1
 Fullwidth=1
 CollapseSpaces=1
@@ -83,11 +85,12 @@ Notify=1
 | `Enabled` | `1` | 是否启用 `Ctrl+C` 文本整理；`1/0`、`true/false`、`yes/no`、`on/off` 均可 |
 | `SinglePress` | `0` | 是否单次 `Ctrl+C` 即触发（`1`）或保持三连按触发（`0`） |
 | `IntervalMs` | `230` | 相邻两次 `Ctrl+C` 的最大间隔（毫秒），有效范围 150–3000，越界或非法值按默认处理 |
-| `Accents` | `1` | 单次触发时是否把变音字母、连字等转成英文（三连按始终执行） |
-| `Fullwidth` | `1` | 单次触发时是否把全角字符与标点转成半角（三连按始终执行） |
-| `CollapseSpaces` | `1` | 单次触发时是否把连续空格合并为一个（三连按始终执行） |
-| `TrimSpaces` | `0` | 单次触发时是否去除每一行的首尾空格（保留换行；三连按始终执行） |
-| `CustomReplace` | `1` | 单次触发时是否应用 `[Replace]` 里的自定义替换（`0` 时保留映射但不生效；三连按始终执行） |
+| `ThirdHoldMs` | `600` | 第三次 Ctrl+C 的长按阈值（毫秒），有效范围 100–10000，越界或非法值按默认处理 |
+| `Accents` | `1` | 单次触发时是否把变音字母、连字等转成英文（三连按第三次短按始终执行） |
+| `Fullwidth` | `1` | 单次触发时是否把全角字符与标点转成半角（三连按第三次短按始终执行） |
+| `CollapseSpaces` | `1` | 单次触发时是否把连续空格合并为一个（三连按第三次短按始终执行） |
+| `TrimSpaces` | `0` | 单次触发时是否去除每一行的首尾空格（保留换行；三连按第三次短按始终执行） |
+| `CustomReplace` | `1` | 单次触发时是否应用 `[Replace]` 里的自定义替换（`0` 时保留映射但不生效；三连按第三次短按始终执行） |
 | `Notify` | `1` | 是否在触发后显示右下角通知；`1/0`、`true/false`、`yes/no`、`on/off` 均可 |
 
 `[Replace]` 段（可选）用于自定义字符替换，每行一条 `原字符=替换文本`：
@@ -133,6 +136,8 @@ Notify=1
 
 ```bash
 bash build/build-mingw.sh
+# 或使用 LLVM-MinGW / or LLVM-MinGW
+bash build/build-llvm-mingw.sh
 ```
 
 或手动执行：
@@ -184,12 +189,13 @@ A lightweight Windows tray utility: press `Ctrl+C` three times quickly (or once,
 ### Features
 
 - Lives in the system tray with no main window. Right-click the tray icon to open the menu; double-click it to open settings.
-- Press `Ctrl+C` three times in a row (the gap between presses must not exceed the configured value, 230 ms by default) to trigger cleanup. The third copy completes normally, and the clipboard is cleaned after the burst ends. The settle wait is the configured interval plus 40 ms, with a 220 ms floor (about 270 ms with the default interval), so a follow-up press that still counts as part of the burst cannot arrive after the wait has already ended.
+- Press `Ctrl+C` three times in a row (the gap between presses must not exceed the configured value, 230 ms by default) to trigger cleanup. For a short third press the copy completes normally and cleanup occurs after the burst ends; a held third press activates at the hold threshold instead. The settle wait is the configured interval plus 40 ms, with a 220 ms floor (about 270 ms with the default interval), so a follow-up press that still counts as part of the burst cannot arrive after the wait has already ended.
 - One or two extra presses after reaching three presses no longer undo the result: presses before the burst settles join the same burst and only the last copy is cleaned. For 1.5 seconds after a cleanup, if the clipboard receives **the same original text** again, the cleaned text is written back automatically unless an explicit double-press bypass is used; if **different content** is copied in that window it is treated as a fresh copy and left completely untouched. Pressing another key right after the burst (for example `Ctrl+V`) ends the wait early and cleans immediately, so the paste does not pick up the original text.
-- **Optional single-press trigger**: enable **Trigger on a single Ctrl+C** in the settings window and a single `Ctrl+C` copy is cleaned using the steps selected under **Single-press cleanup steps**. With it off (default), the triple-press trigger is used. **Triple-press is not affected by the single-press selection and always runs the full cleanup** (accents to ASCII, full-width to half-width, collapse consecutive spaces, trim leading/trailing spaces per line, apply custom replacements). Single-press cleanup is completely silent (no toast for success, no text, nothing to change or failure); triple-press keeps its usual notifications.
-- **Double-press raw copy**: press `Ctrl+C` exactly twice within the configured interval and stop. This bypasses cleanup for that copy, cancels pending cleanup and automatic repair, and leaves clipboard content and formats untouched by ClipReplace. It is silent and works with immediate `Ctrl+V`. Three or more presses still perform full cleanup in either trigger mode.
-- **Single-press rich cleanup**: update text in supported HTML/RTF representations while preserving formatting. Unknown/native formats (such as Excel BIFF) are left untouched on single press. A verified single Excel cell (merged or unmerged) uses silent full cleanup on a single press. Empty row/column placeholders covered by a merge are removed from the cleaned text; multiple independent cells, including blank cells, stay untouched on single press. Double press is raw copy; triple press still performs the original full plain-text cleanup.
-- Cleanup rules (the checkboxes in the settings window only apply to single-press triggering; triple-press always runs all of them):
+- **Optional single-press trigger**: enable **Trigger on a single Ctrl+C** in the settings window and a single `Ctrl+C` copy is cleaned using the steps selected under **Single-press cleanup steps**. With it off (default), the triple-press trigger is used. **A short third press is not affected by the single-press selection and runs the full cleanup** (accents to ASCII, full-width to half-width, collapse consecutive spaces, trim leading/trailing spaces per line, apply custom replacements). Single-press cleanup is completely silent (no toast for success, no text, nothing to change or failure); triple-press keeps its usual notifications.
+- **Double-press raw copy**: press `Ctrl+C` exactly twice within the configured interval and stop. This bypasses cleanup for that copy, cancels pending cleanup and automatic repair, and leaves clipboard content and formats untouched by ClipReplace. It is silent and works with immediate `Ctrl+V`. A short third press still performs full cleanup in either trigger mode, while holding the third press activates alphanumeric-only cleanup.
+- **Single-press rich cleanup**: update text in supported HTML/RTF representations while preserving formatting. Unknown/native formats (such as Excel BIFF) are left untouched on single press. A verified single Excel cell (merged or unmerged) uses silent full cleanup on a single press. Empty row/column placeholders covered by a merge are removed from the cleaned text; multiple independent cells, including blank cells, stay untouched on single press. Double press is raw copy; a short third press still performs the original full plain-text cleanup.
+- **Hold the third press for alphanumeric-only cleanup**: press `Ctrl+C` twice quickly, then hold the third chord for at least 600 ms (configurable 100–10000 ms). As soon as the hold threshold is reached (without waiting for release), the text is normalized to ASCII letters and digits, and all other characters, including spaces, line breaks, punctuation, CJK and emoji, are removed. Custom replacements are not applied. Only the third distinct press qualifies; the other gestures are unchanged. Immediate paste briefly waits for a delayed copy; if it has not arrived, that paste is suppressed and can be repeated once the copy completes. Continued C auto-repeat is suppressed after activation so it cannot overwrite the cleaned clipboard. All three presses must originate from the same foreground window. Unrelated clipboard writes or writes from a different clipboard owner window cancel special cleanup. Windows cannot identify writes internal to a shared hidden owner window; unverified ownership or new writes after the originating window loses foreground are rejected.
+- Cleanup rules (the checkboxes in the settings window only apply to single-press triggering; short triple-press always runs all of them):
   1. Latin accented letters from Portuguese, Spanish and other languages are converted to their plain English counterparts: `á→a`, `é→e`, `í→i`, `ó→o`, `ú→u`, `ã→a`, `õ→o`, `ç→c`, `ñ→n`, `ü→u`, `ß→ss`, `æ→ae`, `œ→oe`, etc., preserving case; `¡→!`, `¿→?`, `º→o`, `ª→a`; combining diacritical marks (such as `a` + U+0301) are removed.
   2. Full-width characters and punctuation are converted to half-width: `Ａ→A`, `１→1`, `！→!`, `？→?`, `，→,`, `。→.`, `；→;`, `：→:`, `（）→()`, `【】→[]`, `《》→<>`, `「」→""`, `『』→''`, full-width space → space, curly quotes → straight quotes, em dash → `-`, ellipsis → `...`, etc.
   3. Consecutive spaces are collapsed into one (can be disabled); leading and trailing spaces on each line can be trimmed (opt-in, off by default), while line breaks themselves are preserved (`\r\n`, `\n` and `\r`).
@@ -207,7 +213,7 @@ A lightweight Windows tray utility: press `Ctrl+C` three times quickly (or once,
 3. Right-click the tray icon:
    - **Enable text cleanup**: toggle cleanup on or off; the change is saved immediately.
    - **Start with Windows**: toggle auto-start on login; no administrator rights required.
-   - **Settings...**: enable or disable the tool, choose single-press or triple-press triggering, set the press interval (150–3000 ms), pick the steps used by single-press triggering (accents to ASCII, full-width to half-width, collapse consecutive spaces, trim leading/trailing spaces per line, apply custom replacements; triple-press always runs all of them), edit custom replacement mappings, toggle the bottom-right notification, and restore defaults.
+   - **Settings...**: enable or disable the tool, choose single-press or triple-press triggering, set the press interval (150–3000 ms) and third-press hold threshold (100–10000 ms), pick the steps used by single-press triggering (accents to ASCII, full-width to half-width, collapse consecutive spaces, trim leading/trailing spaces per line, apply custom replacements; short triple-press always runs all of them), edit custom replacement mappings, toggle the bottom-right notification, and restore defaults.
    - **Reload config**: re-read `ClipReplace.ini` from disk without writing.
    - **Open program folder**: open the folder containing the exe in Explorer with `ClipReplace.exe` selected.
    - **Exit**: remove the tray icon and exit.
@@ -239,6 +245,7 @@ The configuration file is always **`ClipReplace.ini` in the same folder as the e
 Enabled=1
 SinglePress=0
 IntervalMs=230
+ThirdHoldMs=600
 Accents=1
 Fullwidth=1
 CollapseSpaces=1
@@ -258,11 +265,12 @@ Notify=1
 | `Enabled` | `1` | Whether `Ctrl+C` cleanup is enabled; accepts `1/0`, `true/false`, `yes/no`, `on/off` |
 | `SinglePress` | `0` | Trigger on a single `Ctrl+C` (`1`) or keep the triple-press trigger (`0`) |
 | `IntervalMs` | `230` | Maximum gap between consecutive `Ctrl+C` presses in milliseconds; valid range 150–3000, out-of-range or invalid values fall back to the default |
-| `Accents` | `1` | Whether single-press cleanup converts accented letters and ligatures to plain ASCII (triple-press always does) |
-| `Fullwidth` | `1` | Whether single-press cleanup converts full-width characters and punctuation to half-width (triple-press always does) |
-| `CollapseSpaces` | `1` | Whether single-press cleanup collapses consecutive spaces into one (triple-press always does) |
-| `TrimSpaces` | `0` | Whether single-press cleanup trims leading and trailing spaces on each line (line breaks are kept; triple-press always does) |
-| `CustomReplace` | `1` | Whether single-press cleanup applies the custom mappings in `[Replace]` (`0` keeps them but ignores them; triple-press always applies them) |
+| `ThirdHoldMs` | `600` | Third-press hold threshold in milliseconds (100–10000; invalid values use the default) |
+| `Accents` | `1` | Whether single-press cleanup converts accented letters and ligatures to plain ASCII (short triple-press always does) |
+| `Fullwidth` | `1` | Whether single-press cleanup converts full-width characters and punctuation to half-width (short triple-press always does) |
+| `CollapseSpaces` | `1` | Whether single-press cleanup collapses consecutive spaces into one (short triple-press always does) |
+| `TrimSpaces` | `0` | Whether single-press cleanup trims leading and trailing spaces on each line (line breaks are kept; short triple-press always does) |
+| `CustomReplace` | `1` | Whether single-press cleanup applies the custom mappings in `[Replace]` (`0` keeps them but ignores them; short triple-press always applies them) |
 | `Notify` | `1` | Whether to show the bottom-right notification after a trigger; accepts `1/0`, `true/false`, `yes/no`, `on/off` |
 
 The optional `[Replace]` section defines custom character replacements, one `source=replacement` per line:
@@ -308,6 +316,8 @@ Cross-compile on Linux with MinGW-w64 (Windows 10/11 x64, no extra runtime depen
 
 ```bash
 bash build/build-mingw.sh
+# 或使用 LLVM-MinGW / or LLVM-MinGW
+bash build/build-llvm-mingw.sh
 ```
 
 Or run the steps manually:

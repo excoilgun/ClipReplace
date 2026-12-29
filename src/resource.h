@@ -19,3 +19,4 @@
 #define IDC_ACCENTS      1012
 #define IDC_FULLWIDTH    1013
 #define IDC_CUSTOM       1014
+#define IDC_THIRDHOLD    1015
