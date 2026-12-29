@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <string>
 #include <utility>
 #include <vector>
@@ -26,5 +27,10 @@ struct TransformOptions {
 //   4. Leading / trailing spaces removed on each line (optional)
 std::wstring TransformText(const std::wstring& input, const TransformOptions& opts,
                            const Replacements& replacements = {});
+
+// Optional source position for every output character, used to retain rich-text runs.
+std::wstring TransformTextMapped(const std::wstring& input, const TransformOptions& opts,
+                                 const Replacements& replacements,
+                                 std::vector<std::size_t>* origins);
 
 }  // namespace triplecopy

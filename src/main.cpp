@@ -6,6 +6,8 @@
 #include <objidl.h>
 #include <gdiplus.h>
 
+#include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -15,6 +17,8 @@
 
 #include "resource.h"
 #include "copy_burst.h"
+#include "clipboard_formats.h"
+#include "rich_transform.h"
 #include "text_transform.h"
 
 namespace {
@@ -908,33 +912,113 @@ bool OpenClipboardWithRetry(int tries = 10) {
     return false;
 }
 
-enum class ClipRead { Failed, NoText, Text };
-enum class ClipWrite { Ok, Memory, Busy, Write };
+enum class ClipRead { Failed, NoText, Text, Protected, ExcelSingle };
+enum class ClipWrite { Ok, Memory, Busy, Write, Protected };
 
-ClipRead ReadClipboardText(std::wstring& text, DWORD& seq, int tries = 10) {
+static_assert(CF_TEXT == 1 && CF_OEMTEXT == 7 && CF_UNICODETEXT == 13 && CF_LOCALE == 16);
+
+// The caller holds the clipboard open. Fail closed if format enumeration
+// fails: a format not understood by ClipReplace may be essential to its owner.
+bool ClipboardHasOnlyPlainTextFormats() {
+    triplecopy::ClipboardFormatScan scan;
+    UINT format = 0;
+    for (;;) {
+        SetLastError(ERROR_SUCCESS);
+        format = EnumClipboardFormats(format);
+        if (!format) return GetLastError() == ERROR_SUCCESS && scan.CanRewrite();
+        scan.Add(format);
+        if (scan.hasOther) return false;
+    }
+}
+
+// Called only with the clipboard open. A single Excel cell is recognized
+// by the source/native format plus the HTML range shape AND the Unicode TSV
+// shape. A one-cell web table, blank trailing cells or a merged range must
+// never be confused with one selected Excel cell.
+bool ClipboardOwnerIsExcel() {
+    HWND owner = GetClipboardOwner(); DWORD pid = 0;
+    if (!owner || !GetWindowThreadProcessId(owner, &pid) || !pid) return false;
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!process) return false;
+    wchar_t path[1024]{}; DWORD n = static_cast<DWORD>(sizeof(path) / sizeof(path[0]));
+    const BOOL ok = QueryFullProcessImageNameW(process, 0, path, &n);
+    CloseHandle(process);
+    if (!ok) return false;
+    const wchar_t* base = wcsrchr(path, L'\\');
+    return _wcsicmp(base ? base + 1 : path, L"EXCEL.EXE") == 0;
+}
+
+bool ReadUnicodeTextLocked(std::wstring& text) {
+    text.clear();
+    HANDLE hData = GetClipboardData(CF_UNICODETEXT);
+    if (!hData) return false;
+    const wchar_t* p = static_cast<const wchar_t*>(GlobalLock(hData));
+    if (!p) return false;
+    const SIZE_T maxChars = GlobalSize(hData) / sizeof(wchar_t);
+    SIZE_T len = 0;
+    while (len < maxChars && p[len] != L'\0') ++len;
+    const bool ok = len < maxChars;
+    if (ok) text.assign(p, len);
+    GlobalUnlock(hData);
+    return ok;
+}
+
+bool ClipboardIsExcelSingleCell() {
+    bool excel = ClipboardOwnerIsExcel(); UINT html = 0, f = 0;
+    for (;;) {
+        SetLastError(ERROR_SUCCESS); f = EnumClipboardFormats(f);
+        if (!f) { if (GetLastError() != ERROR_SUCCESS) return false; break; }
+        wchar_t name[256]{};
+        if (!GetClipboardFormatNameW(f, name, 256)) continue;
+        if (_wcsicmp(name, L"HTML Format") == 0) html = f;
+        if (_wcsicmp(name, L"Biff12") == 0 || _wcsicmp(name, L"Biff8") == 0 ||
+            _wcsicmp(name, L"Biff5") == 0 || _wcsicmp(name, L"Biff4") == 0 ||
+            _wcsicmp(name, L"Biff3") == 0 || _wcsicmp(name, L"Biff") == 0 ||
+            _wcsicmp(name, L"XML Spreadsheet") == 0) excel = true;
+    }
+    if (!excel || !html) return false;
+    HANDLE h = GetClipboardData(html); if (!h) return false;
+    const SIZE_T bytes = GlobalSize(h);
+    // A single cell has a bounded textual payload; fail closed on a huge one.
+    if (!bytes || bytes > 2 * 1024 * 1024) return false;
+    const auto* p = static_cast<const char*>(GlobalLock(h)); if (!p) return false;
+    SIZE_T len = 0; while (len < bytes && p[len] != '\0') ++len;
+    std::string data(p, len); GlobalUnlock(h);
+    if (!triplecopy::IsSingleExcelCellHtml(data)) return false;
+    std::wstring text;
+    return ReadUnicodeTextLocked(text) && triplecopy::IsSingleExcelCellText(text);
+}
+
+ClipRead ReadClipboardText(std::wstring& text, DWORD& seq, int tries = 10, bool full = false,
+                           bool allowSingleExcel = false) {
     text.clear();
     seq = 0;
     if (!OpenClipboardWithRetry(tries)) return ClipRead::Failed;
     seq = GetClipboardSequenceNumber();
-    bool hasText = false;
-    if (HANDLE hData = GetClipboardData(CF_UNICODETEXT)) {
-        if (const wchar_t* p = static_cast<const wchar_t*>(GlobalLock(hData))) {
-            const SIZE_T maxChars = GlobalSize(hData) / sizeof(wchar_t);
-            size_t len = 0;
-            while (len < maxChars && p[len] != L'\0') ++len;
-            text.assign(p, len);
-            GlobalUnlock(hData);
-            hasText = true;
-        }
+    if (!IsClipboardFormatAvailable(CF_UNICODETEXT)) {
+        CloseClipboard();
+        return ClipRead::NoText;
     }
+    bool excelSingle = false;
+    if (!full && !ClipboardHasOnlyPlainTextFormats()) {
+        if (!allowSingleExcel || !ClipboardIsExcelSingleCell()) {
+            CloseClipboard();
+            return ClipRead::Protected;
+        }
+        excelSingle = true;
+    }
+    const bool hasText = ReadUnicodeTextLocked(text);
+    if (excelSingle) seq = GetClipboardSequenceNumber();
+
     // Release the clipboard before doing any work so large texts cannot block other apps.
     CloseClipboard();
-    return hasText ? ClipRead::Text : ClipRead::NoText;
+    return hasText ? (excelSingle ? ClipRead::ExcelSingle : ClipRead::Text) : ClipRead::NoText;
 }
 
-// expectedSeq == 0 writes unconditionally; otherwise the clipboard must still be
-// at that sequence number, so a copy that happened meanwhile wins.
-ClipWrite WriteClipboardText(const std::wstring& text, DWORD expectedSeq, int tries = 10) {
+// Only rewrite the same verified clipboard. The deliberate full-cleanup
+// action can flatten rich formats; ordinary cleanup and repair cannot.
+ClipWrite WriteClipboardText(const std::wstring& text, DWORD expectedSeq, int tries = 10, bool full = false,
+                             bool excelSingle = false) {
     const size_t bytes = (text.size() + 1) * sizeof(wchar_t);
     HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, bytes);
     if (!hMem) return ClipWrite::Memory;
@@ -950,7 +1034,20 @@ ClipWrite WriteClipboardText(const std::wstring& text, DWORD expectedSeq, int tr
         GlobalFree(hMem);
         return ClipWrite::Busy;
     }
-    if ((expectedSeq != 0 && GetClipboardSequenceNumber() != expectedSeq) || !EmptyClipboard()) {
+    if (expectedSeq == 0 || GetClipboardSequenceNumber() != expectedSeq) {
+        CloseClipboard();
+        GlobalFree(hMem);
+        return ClipWrite::Busy;
+    }
+    // For a single press/repair, recheck formats under the same lock as
+    // EmptyClipboard. Only a deliberate triple press or a verified single
+    // Excel cell can flatten rich data.
+    if (!full && (excelSingle ? !ClipboardIsExcelSingleCell() : !ClipboardHasOnlyPlainTextFormats())) {
+        CloseClipboard();
+        GlobalFree(hMem);
+        return ClipWrite::Protected;
+    }
+    if (GetClipboardSequenceNumber() != expectedSeq || !EmptyClipboard()) {
         CloseClipboard();
         GlobalFree(hMem);
         return ClipWrite::Busy;
@@ -962,6 +1059,174 @@ ClipWrite WriteClipboardText(const std::wstring& text, DWORD expectedSeq, int tr
     }
     CloseClipboard();
     return ClipWrite::Ok;
+}
+
+// Single-press rich cleanup stages every supported format before writing.
+// Unknown/private formats are left untouched as a group; never discard them.
+enum class RichKind { Text, Ansi, Oem, Locale, Html, Rtf, Keep, Unsupported };
+struct RichItem { UINT id; RichKind kind; std::vector<char> data; std::vector<char> changed; };
+
+RichKind IdentifyRichFormat(UINT f) {
+    if (f == CF_UNICODETEXT) return RichKind::Text;
+    if (f == CF_TEXT) return RichKind::Ansi;
+    if (f == CF_OEMTEXT) return RichKind::Oem;
+    if (f == CF_LOCALE) return RichKind::Locale;
+    if (f == CF_DIB || f == CF_DIBV5) return RichKind::Keep;
+    wchar_t name[256]{};
+    if (!GetClipboardFormatNameW(f, name, 256)) return RichKind::Unsupported;
+    const std::wstring n(name);
+    if (n == L"HTML Format") return RichKind::Html;
+    if (n == L"Rich Text Format" || n == L"Rich Text Format Without Objects") return RichKind::Rtf;
+    // Well-known non-content metadata; preserve their bytes exactly.
+    if (n == L"CanIncludeInClipboardHistory" || n == L"CanUploadToCloudClipboard" ||
+        n == L"ExcludeClipboardContentFromMonitorProcessing" || n == L"Chromium internal source URL")
+        return RichKind::Keep;
+    return RichKind::Unsupported;
+}
+
+bool CaptureRichItems(DWORD expectedSeq, DWORD& seq, std::vector<RichItem>& items, int tries) {
+    if (!OpenClipboardWithRetry(tries)) return false;
+    if (!expectedSeq || GetClipboardSequenceNumber() != expectedSeq) { CloseClipboard(); return false; }
+    bool ok = true, rich = false;
+    UINT f = 0;
+    // Enumerate first, before requesting any delayed clipboard data. If a
+    // native Excel/Office or unknown format is present, do not touch it.
+    for (;;) {
+        SetLastError(ERROR_SUCCESS);
+        f = EnumClipboardFormats(f);
+        if (!f) { if (GetLastError() != ERROR_SUCCESS) ok = false; break; }
+        RichKind kind = IdentifyRichFormat(f);
+        if (kind == RichKind::Unsupported) { ok = false; break; }
+        rich |= kind == RichKind::Html || kind == RichKind::Rtf;
+        items.push_back({f, kind, {}, {}});
+    }
+    if (ok && rich) {
+        std::size_t total = 0;
+        constexpr std::size_t limit = 8 * 1024 * 1024;
+        const bool hasUnicode = std::any_of(items.begin(), items.end(), [](const RichItem& x){return x.kind==RichKind::Text;});
+        if (!hasUnicode) ok = false; // no trustworthy Unicode representation
+        for (auto& item : items) {
+            if (!ok) break;
+            HANDLE h = GetClipboardData(item.id);
+            SIZE_T size = h ? GlobalSize(h) : 0;
+            if (!size || size > limit - total) { ok = false; break; }
+            const auto* p = static_cast<const char*>(GlobalLock(h));
+            if (!p) { ok = false; break; }
+            item.data.assign(p, p + size);
+            GlobalUnlock(h);
+            total += size;
+        }
+        // No new formats may have appeared during delayed rendering.
+        if (ok) {
+            UINT next = 0; std::size_t count = 0;
+            for (;;) {
+                SetLastError(ERROR_SUCCESS); next = EnumClipboardFormats(next);
+                if (!next) { ok = GetLastError() == ERROR_SUCCESS && count == items.size(); break; }
+                if (std::none_of(items.begin(),items.end(),[&](const RichItem& x){return x.id==next;})) { ok=false; break; }
+                ++count;
+            }
+        }
+    } else ok = false;
+    seq = GetClipboardSequenceNumber();
+    CloseClipboard();
+    return ok && seq != 0;
+}
+
+bool UnicodeFromItem(const RichItem& item, std::wstring& text) {
+    if (item.data.size() < sizeof(wchar_t) || item.data.size() % sizeof(wchar_t)) return false;
+    text.resize(item.data.size() / sizeof(wchar_t));
+    std::memcpy(&text[0], item.data.data(), item.data.size());
+    const auto n = text.find(L'\0');
+    if (n == std::wstring::npos) return false;
+    text.resize(n); return true;
+}
+
+UINT ClipboardCodePage(const std::vector<RichItem>& items, bool oem) {
+    for (const auto& item : items) if (item.kind == RichKind::Locale && item.data.size() >= sizeof(LCID)) {
+        LCID id; std::memcpy(&id,item.data.data(),sizeof(id));
+        wchar_t buf[16]{};
+        if (GetLocaleInfoW(id, oem ? LOCALE_IDEFAULTCODEPAGE : LOCALE_IDEFAULTANSICODEPAGE, buf, 16)) {
+            const long cp = wcstol(buf,nullptr,10); if (cp > 0) return static_cast<UINT>(cp);
+        }
+    }
+    return oem ? GetOEMCP() : GetACP();
+}
+
+HGLOBAL AllocClipboardBytes(const std::vector<char>& bytes) {
+    if (bytes.empty()) return nullptr;
+    HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE, bytes.size()); if (!h) return nullptr;
+    void* p=GlobalLock(h); if(!p){GlobalFree(h);return nullptr;}
+    std::memcpy(p,bytes.data(),bytes.size()); GlobalUnlock(h); return h;
+}
+
+void FreeClipboardHandles(std::vector<HGLOBAL>& handles) {
+    for(auto& h:handles) if(h){GlobalFree(h);h=nullptr;}
+}
+
+bool WriteRichItems(const std::vector<RichItem>& items, DWORD seq, int tries) {
+    std::vector<HGLOBAL> next(items.size(),nullptr), backup(items.size(),nullptr);
+    bool ok=true;
+    for(std::size_t i=0;i<items.size();++i) {
+        next[i]=AllocClipboardBytes(items[i].changed.empty()?items[i].data:items[i].changed);
+        backup[i]=AllocClipboardBytes(items[i].data);
+        if(!next[i]||!backup[i]){ok=false;break;}
+    }
+    if(ok && OpenClipboardWithRetry(tries)) {
+        ok = seq != 0 && GetClipboardSequenceNumber() == seq;
+        // Unknown/new formats or a changed sequence cancel the entire write.
+        if(ok){UINT f=0;std::size_t n=0;for(;;){SetLastError(ERROR_SUCCESS);f=EnumClipboardFormats(f);if(!f){ok=GetLastError()==ERROR_SUCCESS&&n==items.size();break;}if(std::none_of(items.begin(),items.end(),[&](const RichItem& x){return x.id==f;})){ok=false;break;}++n;}}
+        if(ok) {
+            ok=EmptyClipboard()!=FALSE;
+            if(ok) {
+                for(std::size_t i=0;i<items.size();++i) {
+                    if(!SetClipboardData(items[i].id,next[i])) {ok=false;break;}
+                    next[i]=nullptr; // ownership transferred to Windows
+                }
+                // Unexpected Win32 failure: restore the original snapshot.
+                if(!ok && EmptyClipboard()) for(std::size_t i=0;i<items.size();++i) {
+                    if(SetClipboardData(items[i].id,backup[i])) backup[i]=nullptr;
+                }
+            }
+        }
+        CloseClipboard();
+    } else ok=false;
+    FreeClipboardHandles(next);FreeClipboardHandles(backup);return ok;
+}
+
+void ProcessRichClipboard(DWORD expectedSeq, const triplecopy::TransformOptions& opts,
+                          const triplecopy::Replacements& replacements, int tries) {
+    if (!expectedSeq || GetClipboardSequenceNumber() != expectedSeq) return;
+    std::vector<RichItem> items; DWORD seq=0;
+    if (!CaptureRichItems(expectedSeq,seq,items,tries)) return;
+    // Delayed rendering can change the sequence while holding the lock;
+    // only process a complete snapshot from the same clipboard contents.
+    if(GetClipboardSequenceNumber()!=seq)return;
+    std::wstring text;
+    for(const auto& item:items) if(item.kind==RichKind::Text && !UnicodeFromItem(item,text)) return;
+    const auto clean=triplecopy::TransformText(text,opts,replacements);
+    bool changed=clean!=text;
+    for(auto& item:items) {
+        if(item.kind!=RichKind::Html && item.kind!=RichKind::Rtf)continue;
+        auto end=std::find(item.data.begin(),item.data.end(),'\0');
+        std::string original(item.data.begin(),end), rewritten;
+        const bool ok=item.kind==RichKind::Html ? triplecopy::RewriteHtmlClipboard(original,opts,replacements,rewritten)
+                                               : triplecopy::RewriteRtfClipboard(original,opts,replacements,rewritten);
+        if(!ok)return; // no partial cleanup if any representation is unsupported
+        if(original!=rewritten){item.changed.assign(rewritten.begin(),rewritten.end());item.changed.push_back('\0');changed=true;}
+    }
+    if(!changed)return;
+    for(auto& item:items){
+        if(item.kind==RichKind::Text){const auto n=(clean.size()+1)*sizeof(wchar_t);item.changed.resize(n);std::memcpy(item.changed.data(),clean.c_str(),n);}
+        else if(item.kind==RichKind::Ansi||item.kind==RichKind::Oem){
+            const UINT cp=ClipboardCodePage(items,item.kind==RichKind::Oem);
+            if(clean.size()>=static_cast<std::size_t>(INT_MAX))return;
+            const int count=static_cast<int>(clean.size()+1);
+            const int n=WideCharToMultiByte(cp,0,clean.c_str(),count,nullptr,0,nullptr,nullptr);if(n<=0)return;
+            item.changed.resize(static_cast<std::size_t>(n));
+            if(WideCharToMultiByte(cp,0,clean.c_str(),count,item.changed.data(),n,nullptr,nullptr)!=n)return;
+        }
+    }
+    WriteRichItems(items,seq,tries);
 }
 
 // ---------------------------------------------------------------- repair window
@@ -1006,7 +1271,7 @@ void RepairClipboardIfNeeded() {
         ClearRepairWindow();
         return;
     }
-    if (r == ClipRead::NoText) {  // images, files: a fresh copy
+    if (r == ClipRead::NoText || r == ClipRead::Protected) {  // non-plain copy
         ClearRepairWindow();
         return;
     }
@@ -1028,8 +1293,17 @@ void RepairClipboardIfNeeded() {
 void ProcessClipboard(bool quiet = false, int tries = 10, bool full = false) {
     std::wstring text;
     DWORD seq = 0;
-    const ClipRead r = ReadClipboardText(text, seq, tries);
+    const ClipRead r = ReadClipboardText(text, seq, tries, full, !full);
     if (r == ClipRead::Failed) return;
+    if (r == ClipRead::Protected) {
+        ClearRepairWindow();
+        triplecopy::TransformOptions opts;
+        opts.accents = g_cfg.accents; opts.fullwidth = g_cfg.fullwidth;
+        opts.collapseSpaces = g_cfg.collapseSpaces; opts.trimSpaces = g_cfg.trimSpaces;
+        opts.custom = g_cfg.applyCustom;
+        ProcessRichClipboard(seq, opts, g_cfg.replacements, tries);
+        return;
+    }
     if (r == ClipRead::NoText) {
         // Single-press cleanup runs on every copy, so stay silent when there is
         // no text (for example copying a file in Explorer).
@@ -1037,13 +1311,14 @@ void ProcessClipboard(bool quiet = false, int tries = 10, bool full = false) {
         return;
     }
 
+    const bool excelSingle = r == ClipRead::ExcelSingle;
+    if (excelSingle) ClearRepairWindow();
     const bool repairing = g_repairUntil != 0 && GetTickCount64() < g_repairUntil;
     if (repairing && text == g_lastCleaned) return;  // already cleaned by an earlier press
 
     triplecopy::TransformOptions opts;
-    if (full) {
-        // Triple-press cleanup always runs every rule, independent of the
-        // single-press selection.
+    if (full || excelSingle) {
+        // Triple press or confirmed one-cell Excel copy uses every rule.
         opts.accents = true;
         opts.fullwidth = true;
         opts.collapseSpaces = true;
@@ -1066,7 +1341,11 @@ void ProcessClipboard(bool quiet = false, int tries = 10, bool full = false) {
     // Do not overwrite the clipboard if another application changed it meanwhile.
     if (GetClipboardSequenceNumber() != seq) return;
 
-    const ClipWrite wr = WriteClipboardText(out, seq, tries);
+    const ClipWrite wr = WriteClipboardText(out, seq, tries, full, excelSingle);
+    if (wr == ClipWrite::Protected) {
+        ClearRepairWindow();
+        return;
+    }
     if (wr != ClipWrite::Ok) {
         // Single-press cleanup is silent; only triple-press reports failures.
         if (!quiet && full) {

@@ -9,10 +9,13 @@ struct Emitter {
     std::wstring& out;
     bool collapse;
     bool lastWasSpace = false;
+    std::vector<std::size_t>* origins = nullptr;
+    std::size_t origin = 0;
 
     void ch(wchar_t c) {
         if (collapse && c == L' ' && lastWasSpace) return;
         out.push_back(c);
+        if (origins) origins->push_back(origin);
         lastWasSpace = (c == L' ');
     }
 
@@ -39,11 +42,12 @@ bool IsFullwidthOrPunct(wchar_t c) {
 
 }  // namespace
 
-std::wstring TransformText(const std::wstring& input, const TransformOptions& opts,
-                           const Replacements& replacements) {
+std::wstring TransformTextMapped(const std::wstring& input, const TransformOptions& opts,
+                                 const Replacements& replacements, std::vector<std::size_t>* origins) {
     std::wstring out;
     out.reserve(input.size());
-    Emitter e{out, opts.collapseSpaces};
+    if (origins) origins->clear();
+    Emitter e{out, opts.collapseSpaces, false, origins, 0};
 
     std::unordered_map<wchar_t, const std::wstring*> custom;
     if (opts.custom && !replacements.empty()) {
@@ -53,6 +57,7 @@ std::wstring TransformText(const std::wstring& input, const TransformOptions& op
 
     for (size_t i = 0; i < input.size(); ++i) {
         const wchar_t c = input[i];
+        e.origin = i;
 
         // UTF-8 BOM decoded as U+FEFF at the very start.
         if (i == 0 && c == 0xFEFF) continue;
@@ -229,6 +234,7 @@ std::wstring TransformText(const std::wstring& input, const TransformOptions& op
         // Trim leading/trailing spaces on every line, keeping line breaks
         // (\r\n, \n or \r) intact.
         std::wstring trimmed;
+        std::vector<std::size_t> trimmedOrigins;
         trimmed.reserve(out.size());
         const size_t n = out.size();
         size_t i = 0;
@@ -240,10 +246,13 @@ std::wstring TransformText(const std::wstring& input, const TransformOptions& op
             size_t end = lineEnd;
             while (end > begin && out[end - 1] == L' ') --end;
             trimmed.append(out, begin, end - begin);
+            if (origins) trimmedOrigins.insert(trimmedOrigins.end(), origins->begin() + begin, origins->begin() + end);
             if (lineEnd >= n) break;
             trimmed.push_back(out[lineEnd]);
+            if (origins) trimmedOrigins.push_back((*origins)[lineEnd]);
             if (out[lineEnd] == L'\r' && lineEnd + 1 < n && out[lineEnd + 1] == L'\n') {
                 trimmed.push_back(L'\n');
+                if (origins) trimmedOrigins.push_back((*origins)[lineEnd + 1]);
                 i = lineEnd + 2;
             } else {
                 i = lineEnd + 1;
@@ -251,9 +260,15 @@ std::wstring TransformText(const std::wstring& input, const TransformOptions& op
             if (i >= n) break;
         }
         out.swap(trimmed);
+        if (origins) origins->swap(trimmedOrigins);
     }
 
     return out;
+}
+
+std::wstring TransformText(const std::wstring& input, const TransformOptions& opts,
+                           const Replacements& replacements) {
+    return TransformTextMapped(input, opts, replacements, nullptr);
 }
 
 }  // namespace triplecopy
