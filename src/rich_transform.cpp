@@ -178,9 +178,28 @@ bool RewriteHtmlClipboard(const std::string& input,const TransformOptions& opts,
 }
 
 namespace {
-// HTML tag attributes must describe a single (unmerged) cell/column. No
-// substring guesses: quoted style and data attributes are skipped correctly.
-bool UnitSpans(std::string_view attrs) {
+struct Spans {
+    unsigned rows = 1, cols = 1, span = 1;
+    bool hasRows = false, hasCols = false, hasSpan = false;
+};
+
+bool PositiveSpan(std::string_view value, unsigned limit, unsigned& out) {
+    if (value.empty()) return false;
+    unsigned n = 0;
+    for(char c : value) {
+        if(c<'0'||c>'9')return false;
+        const unsigned d=c-'0';
+        if(n>(limit-d)/10)return false;
+        n=n*10+d;
+    }
+    if(!n)return false;
+    out=n;
+    return true;
+}
+
+// Parse actual attributes rather than matching substrings in quoted styles
+// or data attributes. Duplicate, zero, nonnumeric and oversized spans fail closed.
+bool ReadSpans(std::string_view attrs, Spans& spans) {
     std::size_t i=0;
     const auto ws=[](char c){return std::isspace(static_cast<unsigned char>(c))!=0;};
     while(i<attrs.size()) {
@@ -198,13 +217,24 @@ bool UnitSpans(std::string_view attrs) {
             if(attrs[i]=='\''||attrs[i]=='"') {char q=attrs[i++];auto e=attrs.find(q,i);if(e==std::string_view::npos)return false;value=attrs.substr(i,e-i);i=e+1;}
             else {start=i;while(i<attrs.size()&&!ws(attrs[i]))++i;value=attrs.substr(start,i-start);}
         }
-        if(InList(key,{"rowspan","colspan","span"})&&value!="1")return false;
+        if(key=="rowspan") {
+            if(spans.hasRows||!PositiveSpan(value,1048576,spans.rows))return false;
+            spans.hasRows=true;
+        } else if(key=="colspan") {
+            if(spans.hasCols||!PositiveSpan(value,16384,spans.cols))return false;
+            spans.hasCols=true;
+        } else if(key=="span") {
+            if(spans.hasSpan||!PositiveSpan(value,16384,spans.span))return false;
+            spans.hasSpan=true;
+        }
     }
     return true;
 }
-}
 
-bool IsSingleExcelCellHtml(const std::string& input) {
+// Excel exports a merge as one actual TD with rowspan/colspan, optionally
+// accompanied by empty TRs and width-alignment rows. Any *second* TD (even
+// blank) makes this a multi-cell copy and must preserve its native formats.
+bool SingleExcelCellRange(const std::string& input, Spans& range) {
     HeaderField h0,h1,f0,f1;
     const auto head=std::min<std::size_t>(input.size(),16384);
     if(!Field(input,"StartHTML:",head,h0)||!Field(input,"EndHTML:",head,h1)||
@@ -213,14 +243,16 @@ bool IsSingleExcelCellHtml(const std::string& input) {
     for(auto* f:{&h0,&h1,&f0,&f1})if(f->at+f->width>h0.value)return false;
     const std::string_view doc(input.data()+h0.value,h1.value-h0.value);
     const std::string lower=Lower(std::string(doc));
-    unsigned tables=0,rows=0,cells=0,columns=0;
-    bool table=false,row=false,cell=false;
+    unsigned tables=0,rows=0,cells=0,columns=0,groupColumns=0;
+    bool table=false,row=false,cell=false,group=false;
+    Spans groupSpan;
     for(std::size_t i=0;i<doc.size();) {
         i=doc.find('<',i);if(i==std::string_view::npos)break;
         if(doc.substr(i,4)=="<!--") {auto e=doc.find("-->",i+4);if(e==std::string_view::npos)return false;i=e+3;continue;}
         // Excel's generated width-alignment row is not a copied cell range.
-        if(std::string_view(lower).substr(i,32)=="<![if supportmisalignedcolumns]>") {
-            auto e=lower.find("<![endif]>",i+32);if(e==std::string::npos)return false;i=e+10;continue;
+        constexpr std::string_view align="<![if supportmisalignedcolumns]>";
+        if(std::string_view(lower).substr(i,align.size())==align) {
+            auto e=lower.find("<![endif]>",i+align.size());if(e==std::string::npos)return false;i=e+10;continue;
         }
         std::size_t j=i+1;char quote=0;
         for(;j<doc.size();++j){char c=doc[j];if(quote){if(c==quote)quote=0;}else if(c=='\''||c=='"')quote=c;else if(c=='>')break;}
@@ -230,27 +262,48 @@ bool IsSingleExcelCellHtml(const std::string& input) {
         auto name=std::string_view(lower).substr(t,e-t);
         if(!closing&&(name=="style"||name=="script")) {auto z=lower.find(std::string("</")+std::string(name),j+1);if(z==std::string::npos)return false;i=z;continue;}
         if(name=="table") {
-            if(closing){if(!table||row||cell)return false;table=false;}
+            if(closing){if(!table||row||cell||group)return false;table=false;}
             else {if(table||++tables!=1)return false;table=true;}
         } else if(name=="tr") {
             if(closing){if(!row||cell)return false;row=false;}
-            else {if(!table||row||++rows!=1)return false;row=true;}
+            else {if(!table||row||group||++rows>1048576)return false;row=true;}
         } else if(name=="td"||name=="th") {
             if(closing){if(!cell)return false;cell=false;}
-            else {if(!table||!row||cell||++cells!=1||!UnitSpans(doc.substr(e,j-e)))return false;cell=true;}
-        } else if(!closing&&(name=="col"||name=="colgroup")) {
-            if(!table||!UnitSpans(doc.substr(e,j-e)))return false;
-            if(name=="col"&&++columns>1)return false;
+            else {
+                if(!table||!row||cell||rows!=1||++cells!=1||
+                   !ReadSpans(doc.substr(e,j-e),range)||range.span!=1)return false;
+                cell=true;
+            }
+        } else if(name=="colgroup") {
+            if(closing) {
+                if(!group)return false;
+                if(groupColumns&&groupSpan.hasSpan)return false;
+                const unsigned add=groupColumns?groupColumns:groupSpan.span;
+                if(add>16384-columns)return false;
+                columns+=add;group=false;
+            } else {
+                if(!table||row||group||rows)return false;
+                groupSpan={};groupColumns=0;
+                if(!ReadSpans(doc.substr(e,j-e),groupSpan)||groupSpan.rows!=1||groupSpan.cols!=1)return false;
+                group=true;
+            }
+        } else if(name=="col"&&!closing) {
+            Spans col;
+            if(!table||row||rows||!ReadSpans(doc.substr(e,j-e),col)||col.rows!=1||col.cols!=1)return false;
+            auto& count=group?groupColumns:columns;
+            if(col.span>16384-count)return false;
+            count+=col.span;
         }
         i=j+1;
     }
-    return tables==1&&rows==1&&cells==1&&!table&&!row&&!cell;
+    return tables==1&&cells==1&&!table&&!row&&!cell&&!group&&
+           rows<=range.rows&&columns<=range.cols;
 }
 
-bool IsSingleExcelCellText(const std::wstring& text) {
-    // A one-cell Excel TSV copy may be quoted (embedded tab, newline, or
-    // quote). A field separator or a second record must never be flattened.
-    std::size_t i=0;
+// Return the extent of one field; embedded tabs, CR/LF and escaped quotes
+// inside an Excel-quoted field are content, not cell separators.
+bool FirstExcelField(const std::wstring& text, std::size_t& i) {
+    i=0;
     if(!text.empty()&&text[0]==L'"') {
         ++i;bool closed=false;
         while(i<text.size()) {
@@ -258,15 +311,67 @@ bool IsSingleExcelCellText(const std::wstring& text) {
             if(i<text.size()&&text[i]==L'"'){++i;continue;}
             closed=true;break;
         }
-        if(!closed)return false;
-    } else {
-        while(i<text.size()&&text[i]!=L'\t'&&text[i]!=L'\r'&&text[i]!=L'\n')++i;
+        return closed;
     }
-    if(i==text.size())return true;
-    if(text[i]==L'\r'){++i;if(i<text.size()&&text[i]==L'\n')++i;}
-    else if(text[i]==L'\n')++i;
-    else return false;
-    return i==text.size();
+    while(i<text.size()&&text[i]!=L'\t'&&text[i]!=L'\r'&&text[i]!=L'\n')++i;
+    return true;
+}
+
+bool ConsumeRecordEnd(std::wstring_view text,std::size_t& i) {
+    if(i==text.size())return false;
+    if(text[i]==L'\r'){++i;if(i<text.size()&&text[i]==L'\n')++i;return true;}
+    if(text[i]==L'\n'){++i;return true;}
+    return false;
+}
+}
+
+bool IsSingleExcelCellHtml(const std::string& input) {
+    Spans range;
+    return SingleExcelCellRange(input,range);
+}
+
+bool IsSingleExcelCellText(const std::wstring& text) {
+    std::size_t i=0;
+    if(!FirstExcelField(text,i))return false;
+    return i==text.size()||(ConsumeRecordEnd(text,i)&&i==text.size());
+}
+
+bool ExtractSingleExcelCellText(const std::string& html,const std::wstring& text,
+                                std::wstring& cellText) {
+    Spans range;
+    if(!SingleExcelCellRange(html,range))return false;
+    // Preserve the established ordinary cell behavior, including quoted text.
+    if(IsSingleExcelCellText(text)) {cellText=text;return true;}
+    if(range.rows==1&&range.cols==1)return false;
+    std::size_t i=0;
+    if(!FirstExcelField(text,i))return false;
+    const auto fieldEnd=i;
+    unsigned rows=0,cols=0;
+    std::wstring_view terminator;
+    // A merged range can be represented as a single field or as its rectangular
+    // footprint. Only empty covered cells are permitted; each axis may be
+    // collapsed to one, otherwise it must exactly match the HTML span.
+    for(;;) {
+        unsigned fields=1;
+        while(i<text.size()&&text[i]==L'\t') {
+            ++i;
+            if(++fields>range.cols)return false;
+        }
+        if(++rows>range.rows|| (fields!=1&&fields!=range.cols)||
+           (rows>1&&fields!=cols))return false;
+        cols=fields;
+        if(i==text.size())break;
+        const auto e=i;
+        if(!ConsumeRecordEnd(text,i))return false;
+        if(rows==1)terminator=std::wstring_view(text).substr(e,i-e);
+        if(i==text.size())break;
+        // Subsequent fields must be empty covered placeholders.
+        if(text[i]!=L'\t'&&text[i]!=L'\r'&&text[i]!=L'\n')return false;
+    }
+    if(rows!=1&&rows!=range.rows)return false;
+    cellText=text.substr(0,fieldEnd);
+    cellText.append(terminator);
+    return true;
 }
 
 namespace {

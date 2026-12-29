@@ -42,9 +42,9 @@ int main(){
  assert(IsSingleExcelCellHtml(html("<style>.x{color:red}</style><table><tr><td class=x>line<br>two</td></tr></table>")));
  assert(!IsSingleExcelCellHtml(html("<table><tr><td>a</td><td></td></tr></table>")));
  assert(!IsSingleExcelCellHtml(html("<table><tr><td>a</td></tr><tr><td></td></tr></table>")));
- assert(!IsSingleExcelCellHtml(html("<table><tr><td colspan='2'>merged</td></tr></table>")));
- assert(!IsSingleExcelCellHtml(html("<table><tr><td rowspan=2>merged</td></tr></table>")));
- assert(!IsSingleExcelCellHtml(html("<table><tr><td data-uri=http://example.test colspan=2>merged</td></tr></table>")));
+ assert(IsSingleExcelCellHtml(html("<table><tr><td colspan='2'>merged</td></tr></table>")));
+ assert(IsSingleExcelCellHtml(html("<table><tr><td rowspan=2>merged</td></tr></table>")));
+ assert(IsSingleExcelCellHtml(html("<table><tr><td data-uri=http://example.test colspan=2>merged</td></tr></table>")));
  assert(!IsSingleExcelCellHtml(html("<table><col span=2><tr><td>a</td></tr></table>")));
  assert(!IsSingleExcelCellHtml(html("<table><tr><td><table><tr><td>nested</td></tr></table></td></tr></table>")));
  assert(!IsSingleExcelCellHtml(html("<table><tr><td>a</td></tr><tr style='display:none'><td></td></tr></table>")));
@@ -58,5 +58,57 @@ int main(){
  assert(!IsSingleExcelCellText(L"a\r\n\r\n"));
  assert(!IsSingleExcelCellText(L"\"a\"\t\"b\"\r\n"));
  assert(!IsSingleExcelCellText(L"\"a"));
- std::puts("Mapped text, HTML, RTF and Excel one-cell range tests passed.");
+ // A merged cell counts as one logical cell, including its covered empty
+ // TSV columns/rows. The resulting text matches the ordinary unmerged copy.
+ std::wstring extracted;
+ const auto normal=html("<table><tr><td>normal</td></tr></table>");
+ const auto horizontal=html("<table><col span=3 width=64><tr><td colspan=3>merged</td></tr></table>");
+ const auto vertical=html("<table><tr><td rowspan='3'>merged</td></tr><tr></tr><tr></tr></table>");
+ const auto rectangle=html("<table><colgroup><col span=2></colgroup><tr><td colspan=2 rowspan=2>merged</td></tr><tr height=20></tr><![if supportMisalignedColumns]><tr height=0 style='display:none'><td></td><td></td></tr><![endif]></table>");
+ const auto group=html("<table><colgroup span=2></colgroup><tr><td colspan='2'>merged</td></tr></table>");
+ const auto partialMetadata=html("<table><col width=64><tr><td colspan=2 rowspan=3>merged</td></tr><tr></tr></table>");
+ auto expect=[&](const std::string& h,const std::wstring& input,const std::wstring& wanted){
+     assert(ExtractSingleExcelCellText(h,input,extracted)&&extracted==wanted);
+ };
+ expect(normal,L"olá\r\n",L"olá\r\n");
+ expect(horizontal,L"  Ｏlá  \t\t\r\n",L"  Ｏlá  \r\n");
+ assert(TransformText(extracted,opts)==L"Ola\r\n");
+ expect(horizontal,L"merged\t\t",L"merged");
+ expect(horizontal,L"merged\r\n",L"merged\r\n");
+ expect(vertical,L"  abc  \r\n\r\n\r\n",L"  abc  \r\n");
+ expect(vertical,L"merged\n\n\n",L"merged\n");
+ expect(rectangle,L"merged\t\r\n\t\r\n",L"merged\r\n");
+ expect(rectangle,L"merged\t\r\n",L"merged\r\n");
+ expect(rectangle,L"merged\r\n\r\n",L"merged\r\n");
+ expect(rectangle,L"\"one\ttwo\r\nthree\"\t\r\n\t\r\n",L"\"one\ttwo\r\nthree\"\r\n");
+ expect(group,L"merged\t\r\n",L"merged\r\n");
+ expect(partialMetadata,L"merged\t\r\n\t\r\n\t\r\n",L"merged\r\n");
+
+ // Multiple independent cells, even if blank or merged themselves, stay rich.
+ for(const auto& bad:{
+     html("<table><tr><td colspan=2>merged</td><td></td></tr></table>"),
+     html("<table><tr><td rowspan=2>merged</td></tr><tr><td></td></tr></table>"),
+     html("<table><tr><td colspan=2>a</td><td colspan=2>b</td></tr></table>"),
+     html("<table><tr><td colspan=2>a</td></tr><tr><td colspan=2>b</td></tr></table>"),
+     html("<table><col span=3><tr><td colspan=2>a</td></tr></table>"),
+     html("<table><colgroup span=2></colgroup><tr><td>a</td></tr></table>"),
+     html("<table><tr><td colspan=0>a</td></tr></table>"),
+     html("<table><tr><td rowspan=-1>a</td></tr></table>"),
+     html("<table><tr><td colspan=2 colspan=3>a</td></tr></table>"),
+     html("<table><tr><td colspan=9999999999999999999>a</td></tr></table>"),
+     html("<table><tr></tr><tr><td rowspan=2>a</td></tr></table>"),
+     html("<table><tr><td rowspan=2>a</td></tr><tr></tr><tr></tr></table>")
+ }) assert(!ExtractSingleExcelCellText(bad,L"abc",extracted));
+ assert(!ExtractSingleExcelCellText(normal,L"a\t",extracted));
+ assert(!ExtractSingleExcelCellText(normal,L"a\r\n\r\n",extracted));
+ assert(!ExtractSingleExcelCellText(horizontal,L"a\tb\t",extracted));
+ assert(!ExtractSingleExcelCellText(horizontal,L"a\t",extracted));
+ assert(!ExtractSingleExcelCellText(horizontal,L"a\t\t\t",extracted));
+ assert(!ExtractSingleExcelCellText(horizontal,L"a\t\t\r\n\r\n",extracted));
+ assert(!ExtractSingleExcelCellText(vertical,L"a\r\nb\r\n\r\n",extracted));
+ assert(!ExtractSingleExcelCellText(vertical,L"a\r\n\r\n",extracted));
+ assert(!ExtractSingleExcelCellText(rectangle,L"a\t\r\n\r\n",extracted));
+ assert(!ExtractSingleExcelCellText(rectangle,L"a\t\r\n\tb\r\n",extracted));
+ assert(!ExtractSingleExcelCellText(rectangle,L"a\t\r\n\"\"\t\r\n",extracted));
+ std::puts("Mapped text, HTML, RTF and ordinary/merged Excel single-cell tests passed.");
 }

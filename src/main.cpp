@@ -933,8 +933,8 @@ bool ClipboardHasOnlyPlainTextFormats() {
 
 // Called only with the clipboard open. A single Excel cell is recognized
 // by the source/native format plus the HTML range shape AND the Unicode TSV
-// shape. A one-cell web table, blank trailing cells or a merged range must
-// never be confused with one selected Excel cell.
+// shape. A one-cell web table or any independent trailing cell must never
+// be confused with one selected Excel cell; verified merges count as one.
 bool ClipboardOwnerIsExcel() {
     HWND owner = GetClipboardOwner(); DWORD pid = 0;
     if (!owner || !GetWindowThreadProcessId(owner, &pid) || !pid) return false;
@@ -963,7 +963,7 @@ bool ReadUnicodeTextLocked(std::wstring& text) {
     return ok;
 }
 
-bool ClipboardIsExcelSingleCell() {
+bool ClipboardIsExcelSingleCell(std::wstring* cellText = nullptr) {
     bool excel = ClipboardOwnerIsExcel(); UINT html = 0, f = 0;
     for (;;) {
         SetLastError(ERROR_SUCCESS); f = EnumClipboardFormats(f);
@@ -984,13 +984,15 @@ bool ClipboardIsExcelSingleCell() {
     const auto* p = static_cast<const char*>(GlobalLock(h)); if (!p) return false;
     SIZE_T len = 0; while (len < bytes && p[len] != '\0') ++len;
     std::string data(p, len); GlobalUnlock(h);
-    if (!triplecopy::IsSingleExcelCellHtml(data)) return false;
-    std::wstring text;
-    return ReadUnicodeTextLocked(text) && triplecopy::IsSingleExcelCellText(text);
+    std::wstring text, extracted;
+    if (!ReadUnicodeTextLocked(text) ||
+        !triplecopy::ExtractSingleExcelCellText(data, text, extracted)) return false;
+    if (cellText) *cellText = std::move(extracted);
+    return true;
 }
 
 ClipRead ReadClipboardText(std::wstring& text, DWORD& seq, int tries = 10, bool full = false,
-                           bool allowSingleExcel = false) {
+                           bool allowSingleExcel = false, std::wstring* excelCellText = nullptr) {
     text.clear();
     seq = 0;
     if (!OpenClipboardWithRetry(tries)) return ClipRead::Failed;
@@ -1001,7 +1003,7 @@ ClipRead ReadClipboardText(std::wstring& text, DWORD& seq, int tries = 10, bool 
     }
     bool excelSingle = false;
     if (!full && !ClipboardHasOnlyPlainTextFormats()) {
-        if (!allowSingleExcel || !ClipboardIsExcelSingleCell()) {
+        if (!allowSingleExcel || !ClipboardIsExcelSingleCell(excelCellText)) {
             CloseClipboard();
             return ClipRead::Protected;
         }
@@ -1293,7 +1295,8 @@ void RepairClipboardIfNeeded() {
 void ProcessClipboard(bool quiet = false, int tries = 10, bool full = false) {
     std::wstring text;
     DWORD seq = 0;
-    const ClipRead r = ReadClipboardText(text, seq, tries, full, !full);
+    std::wstring excelCellText;
+    const ClipRead r = ReadClipboardText(text, seq, tries, full, !full, &excelCellText);
     if (r == ClipRead::Failed) return;
     if (r == ClipRead::Protected) {
         ClearRepairWindow();
@@ -1331,7 +1334,7 @@ void ProcessClipboard(bool quiet = false, int tries = 10, bool full = false) {
         opts.trimSpaces = g_cfg.trimSpaces;
         opts.custom = g_cfg.applyCustom;
     }
-    const std::wstring out = triplecopy::TransformText(text, opts, g_cfg.replacements);
+    const std::wstring out = triplecopy::TransformText(excelSingle ? excelCellText : text, opts, g_cfg.replacements);
     const bool sameAsLast = repairing && out == g_lastCleaned;
     if (out == text) {
         if (!quiet && full) ShowToast(L"文本无需整理");
