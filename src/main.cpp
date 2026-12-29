@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "resource.h"
+#include "copy_burst.h"
 #include "text_transform.h"
 
 namespace {
@@ -96,8 +97,7 @@ std::string g_lastSaved;
 Config g_cfg;
 
 bool g_cDown = false;
-int g_pressCount = 0;
-ULONGLONG g_lastPressTick = 0;
+triplecopy::CopyBurst g_copyBurst;
 DWORD g_burstSeq = 0;
 DWORD g_triggerSeq = 0;
 int g_waitMs = 0;
@@ -105,11 +105,14 @@ bool g_dialogOpen = false;
 // Whether the cleanup waiting for the clipboard is a full cleanup (triple press)
 // rather than the selected single-press cleanup.
 bool g_pendingFull = true;
+bool g_waitingClipboard = false;
 
 // Text of the last cleanup, kept for the repair window.
 std::wstring g_lastOriginal;
 std::wstring g_lastCleaned;
 ULONGLONG g_repairUntil = 0;
+bool g_repairDeferred = false;
+DWORD g_deferredRepairSeq = 0;
 
 HWND g_toast = nullptr;
 HDC g_toastDC = nullptr;
@@ -968,15 +971,58 @@ ClipWrite WriteClipboardText(const std::wstring& text, DWORD expectedSeq, int tr
 // cleaned. Anything else is a fresh copy and is left untouched.
 
 void ArmRepairWindow() {
+    g_repairDeferred = false;
     g_repairUntil = GetTickCount64() + kRepairWindowMs;
     if (g_hwnd) SetTimer(g_hwnd, TIMER_REPAIR, static_cast<UINT>(kRepairWindowMs + 50), nullptr);
 }
 
 void ClearRepairWindow() {
     g_repairUntil = 0;
+    g_repairDeferred = false;
     g_lastOriginal.clear();
     g_lastCleaned.clear();
     if (g_hwnd) KillTimer(g_hwnd, TIMER_REPAIR);
+}
+
+void RepairClipboardIfNeeded() {
+    if (g_repairUntil == 0 || !g_cfg.enabled || g_dialogOpen) return;
+    // A clipboard change observed during the previous repair window can be
+    // deferred while deciding whether the first press becomes a raw copy.
+    const bool deferred = g_repairDeferred &&
+                          GetClipboardSequenceNumber() == g_deferredRepairSeq;
+    g_repairDeferred = false;
+    if (GetTickCount64() >= g_repairUntil && !deferred) {
+        ClearRepairWindow();
+        return;
+    }
+    std::wstring text;
+    DWORD seq = 0;
+    const ClipRead r = ReadClipboardText(text, seq);
+    if (r == ClipRead::Failed) {
+        if (GetTickCount64() >= g_repairUntil) ClearRepairWindow();
+        return;
+    }
+    if (GetTickCount64() >= g_repairUntil && (!deferred || seq != g_deferredRepairSeq)) {
+        ClearRepairWindow();
+        return;
+    }
+    if (r == ClipRead::NoText) {  // images, files: a fresh copy
+        ClearRepairWindow();
+        return;
+    }
+    if (text == g_lastCleaned) {  // our own write
+        if (GetTickCount64() >= g_repairUntil) ClearRepairWindow();
+        return;
+    }
+    if (text != g_lastOriginal) {             // different text: a fresh copy
+        ClearRepairWindow();
+        return;
+    }
+    if (WriteClipboardText(g_lastCleaned, seq) == ClipWrite::Ok) {
+        ArmRepairWindow();
+    } else {
+        ClearRepairWindow();
+    }
 }
 
 void ProcessClipboard(bool quiet = false, int tries = 10, bool full = false) {
@@ -1044,33 +1090,42 @@ UINT DebounceMs() {
     return fromInterval > kMinDebounceMs ? fromInterval : kMinDebounceMs;
 }
 
+void CancelPendingClipboard() {
+    g_waitingClipboard = false;
+    if (g_hwnd) KillTimer(g_hwnd, TIMER_CLIPBOARD);
+}
+
 void OnCtrlCPressed() {
     if (!g_cfg.enabled || g_dialogOpen) return;
 
+    // A later copy supersedes a delayed cleanup of an earlier copy.
+    CancelPendingClipboard();
     const ULONGLONG now = GetTickCount64();
-    if (g_pressCount > 0 && now - g_lastPressTick <= static_cast<ULONGLONG>(g_cfg.intervalMs)) {
-        ++g_pressCount;
-    } else {
-        // A new burst: drop any settle timer left over from the previous one so
-        // it cannot clean the clipboard on behalf of this single press.
+    if (!g_copyBurst.Press(now, static_cast<unsigned>(g_cfg.intervalMs))) {
+        // A new gesture supersedes the previous deferred clipboard change.
+        g_repairDeferred = false;
         if (g_hwnd) KillTimer(g_hwnd, TIMER_DEBOUNCE);
-        g_pressCount = 1;
         g_burstSeq = GetClipboardSequenceNumber();
     }
-    g_lastPressTick = now;
 
-    if (g_cfg.singlePress || g_pressCount >= 3) {
-        // Restart the settle timer on every press: extra presses join the burst
-        // instead of copying the original text over the cleaned result. In
-        // single-press mode the same wait is used so a quick triple press is
-        // still recognized and gets the full cleanup.
+    const auto action = g_copyBurst.Action(g_cfg.singlePress);
+    if (action == triplecopy::CopyAction::Bypass) {
+        // Before the second Ctrl+C reaches the source app, stop the old
+        // repair window too. Otherwise it can silently restore cleaned text
+        // and remove other clipboard formats from the raw copy.
+        ClearRepairWindow();
+    }
+    if (action != triplecopy::CopyAction::None || g_repairUntil != 0) {
+        // Wait for the burst to finish, including exactly two presses. A
+        // third (or further) press still requests the usual full cleanup.
         SetTimer(g_hwnd, TIMER_DEBOUNCE, DebounceMs(), nullptr);
     }
 }
 
 void CancelBurst() {
-    g_pressCount = 0;
+    g_copyBurst.Clear();
     if (g_hwnd) KillTimer(g_hwnd, TIMER_DEBOUNCE);
+    CancelPendingClipboard();
 }
 
 bool IsModifierKey(DWORD vk) {
@@ -1102,15 +1157,18 @@ LRESULT CALLBACK KeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
                     }
                 }
             } else if (!IsModifierKey(k->vkCode)) {
-                const int needed = g_cfg.singlePress ? 1 : 3;
-                if (g_pressCount >= needed) {
-                    // Another key (typically Ctrl+V) ends the wait: clean now so
-                    // the paste picks up the cleaned text.
-                    const bool full = g_pressCount >= 3;
+                const auto action = g_copyBurst.Action(g_cfg.singlePress);
+                if (g_copyBurst.count > 0) {
+                    // End the burst now for an immediate paste. Exactly two
+                    // presses are a bypass, not a single-press cleanup.
+                    const bool single = g_copyBurst.count == 1;
                     CancelBurst();
-                    ProcessClipboard(true, 3, full);
-                } else {
-                    CancelBurst();  // any other key breaks the consecutive sequence
+                    if (single && GetClipboardSequenceNumber() != g_burstSeq) {
+                        RepairClipboardIfNeeded();
+                    }
+                    if (triplecopy::IsCleanup(action)) {
+                        ProcessClipboard(true, 3, action == triplecopy::CopyAction::FullCleanup);
+                    }
                 }
             }
         } else if (wParam == WM_KEYUP || wParam == WM_SYSKEYUP) {
@@ -1441,21 +1499,40 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_TIMER:
             if (wParam == TIMER_DEBOUNCE) {
                 KillTimer(hwnd, TIMER_DEBOUNCE);
-                const bool full = g_pressCount >= 3;
+                if (!g_cfg.enabled || g_dialogOpen || g_copyBurst.count == 0) return 0;
+                // A WM_TIMER already queued before a second or third press
+                // may survive KillTimer/SetTimer. Never settle the new burst
+                // before its own deadline.
+                const UINT remaining = g_copyBurst.SettleRemaining(GetTickCount64(), DebounceMs());
+                if (remaining != 0) {
+                    SetTimer(hwnd, TIMER_DEBOUNCE, remaining, nullptr);
+                    return 0;
+                }
+                const auto action = g_copyBurst.Action(g_cfg.singlePress);
+                const bool single = g_copyBurst.count == 1;
+                g_copyBurst.Clear();
+                if (single && GetClipboardSequenceNumber() != g_burstSeq) {
+                    RepairClipboardIfNeeded();
+                }
+                if (!triplecopy::IsCleanup(action)) return 0;
+                const bool full = action == triplecopy::CopyAction::FullCleanup;
                 g_pendingFull = full;
-                g_pressCount = 0;
                 if (GetClipboardSequenceNumber() == g_burstSeq) {
                     // The copy has not landed yet; keep waiting for it.
                     g_triggerSeq = g_burstSeq;
                     g_waitMs = 0;
-                    SetTimer(hwnd, TIMER_CLIPBOARD, 60, nullptr);
+                    g_waitingClipboard = SetTimer(hwnd, TIMER_CLIPBOARD, 60, nullptr) != 0;
                 } else {
                     ProcessClipboard(false, 10, full);
                 }
             } else if (wParam == TIMER_REPAIR) {
                 KillTimer(hwnd, TIMER_REPAIR);
-                if (GetTickCount64() >= g_repairUntil) ClearRepairWindow();
+                if (GetTickCount64() >= g_repairUntil && !g_repairDeferred) ClearRepairWindow();
             } else if (wParam == TIMER_CLIPBOARD) {
+                if (!g_waitingClipboard || !g_cfg.enabled || g_dialogOpen) {
+                    CancelPendingClipboard();
+                    return 0;
+                }
                 const DWORD seq = GetClipboardSequenceNumber();
                 if (seq == g_triggerSeq) {
                     if (g_waitMs < 600) {
@@ -1463,41 +1540,26 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                         SetTimer(hwnd, TIMER_CLIPBOARD, 60, nullptr);
                     } else {
                         // No new clipboard content arrived; the copy probably did not happen.
-                        KillTimer(hwnd, TIMER_CLIPBOARD);
+                        CancelPendingClipboard();
                     }
                 } else {
-                    KillTimer(hwnd, TIMER_CLIPBOARD);
+                    CancelPendingClipboard();
                     ProcessClipboard(false, 10, g_pendingFull);
                 }
             }
             return 0;
 
-        case WM_CLIPBOARDUPDATE: {
-            if (g_repairUntil == 0 || !g_cfg.enabled || g_dialogOpen) return 0;
-            if (GetTickCount64() >= g_repairUntil) {
-                ClearRepairWindow();
-                return 0;
-            }
-            std::wstring text;
-            DWORD seq = 0;
-            const ClipRead r = ReadClipboardText(text, seq);
-            if (r == ClipRead::Failed) return 0;
-            if (r == ClipRead::NoText) {  // images, files: a fresh copy
-                ClearRepairWindow();
-                return 0;
-            }
-            if (text == g_lastCleaned) return 0;      // our own write
-            if (text != g_lastOriginal) {             // different text: a fresh copy
-                ClearRepairWindow();
-                return 0;
-            }
-            if (WriteClipboardText(g_lastCleaned, 0) == ClipWrite::Ok) {
-                ArmRepairWindow();
-            } else {
-                ClearRepairWindow();
+        case WM_CLIPBOARDUPDATE:
+            // An explicit first press might become a raw double-copy. Wait
+            // until that burst settles instead of rewriting its clipboard.
+            if (g_copyBurst.count == 0) {
+                RepairClipboardIfNeeded();
+            } else if (g_copyBurst.count == 1 && g_repairUntil != 0 &&
+                       GetTickCount64() < g_repairUntil) {
+                g_repairDeferred = true;
+                g_deferredRepairSeq = GetClipboardSequenceNumber();
             }
             return 0;
-        }
 
         case WM_CLOSE:
             DestroyWindow(hwnd);
